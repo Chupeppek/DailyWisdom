@@ -13,10 +13,10 @@ GEMINI_URL = (
 
 
 def get_api_key():
-    key = "AQ.Ab8RN6L27AM-6HotZljp_HHT1SLobvxzMuVGahnjIgyEbZYMtw"
+    key = os.getenv("GEMINI_API_KEY")
 
     if not key:
-        raise RuntimeError("Не найдена переменная AQ.Ab8RN6L27AM-6HotZljp_HHT1SLobvxzMuVGahnjIgyEbZYMtw")
+        raise RuntimeError("Не задана переменная окружения GEMINI_API_KEY")
 
     return key
 
