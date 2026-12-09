@@ -1,7 +1,14 @@
-
 import asyncio
+import json
+import os
+from pathlib import Path
 
-from database import get_connection, save_quote
+from database import (
+    get_connection,
+    get_quote_archive,
+    init_db,
+    save_quote,
+)
 from sources.drivebird import get_random_quotes
 from translation import translate_quotes_batch
 
@@ -9,12 +16,13 @@ from translation import translate_quotes_batch
 TARGET_QUOTES = 720
 FETCH_SIZE = 50
 TRANSLATION_BATCH_SIZE = 20
-
-# Пауза между запросами к DriveBird.
 DRIVEBIRD_DELAY = 2
-
-# Пауза между запросами к Gemini.
 GEMINI_DELAY = 5
+DRIVEBIRD_API_URL = os.getenv(
+    "DRIVEBIRD_API_URL",
+    "https://www.drivebird.com/api/quotes/random?topic=wisdom",
+)
+ARCHIVE_PATH = Path(__file__).parent / "quotes_archive.json"
 
 
 def get_drivebird_source():
@@ -29,12 +37,23 @@ def get_drivebird_source():
             """
         ).fetchone()
 
-    if not source:
-        raise RuntimeError(
-            "Не найден включённый источник DriveBird в таблице sources"
-        )
+        if source:
+            return dict(source)
 
-    return dict(source)
+        cursor = db.execute(
+            """
+            INSERT INTO sources (name, source_type, api_url, language, enabled)
+            VALUES (?, 'json', ?, 'en', 1)
+            """,
+            ("DriveBird Quotes", DRIVEBIRD_API_URL),
+        )
+        source_id = cursor.lastrowid
+
+        return {
+            "id": source_id,
+            "name": "DriveBird Quotes",
+            "api_url": DRIVEBIRD_API_URL,
+        }
 
 
 def get_saved_ids(source_id):
@@ -52,7 +71,6 @@ def get_saved_ids(source_id):
     return {row["external_id"] for row in rows}
 
 
-
 async def translate_and_save(batch, source_id, saved_ids):
     if not batch:
         return 0
@@ -61,30 +79,17 @@ async def translate_and_save(batch, source_id, saved_ids):
 
     for attempt in range(1, 8):
         try:
-            print(
-                f"\nGemini: переводим пакет из {len(batch)} цитат..."
-            )
-
+            print(f"\nGemini: переводим пакет из {len(batch)} цитат...")
             translations = await translate_quotes_batch([
-                {
-                    "text": quote["text"],
-                    "author": quote["author"]
-                }
+                {"text": quote["text"], "author": quote["author"]}
                 for quote in batch
             ])
-
             break
-
         except Exception as error:
-            print(
-                f"Ошибка Gemini (попытка {attempt}/7): {error}"
-            )
-
+            print(f"Ошибка Gemini (попытка {attempt}/7): {error}")
             if attempt == 7:
                 raise
-
             delay = min(15 * (2 ** (attempt - 1)), 180)
-
             print(f"Повторная попытка через {delay} секунд...")
             await asyncio.sleep(delay)
 
@@ -94,7 +99,7 @@ async def translate_and_save(batch, source_id, saved_ids):
     saved = 0
 
     for original, translated in zip(batch, translations):
-        external_id = original["external_id"]
+        external_id = str(original["external_id"])
 
         if external_id in saved_ids:
             continue
@@ -104,8 +109,8 @@ async def translate_and_save(batch, source_id, saved_ids):
             "text": translated["text"],
             "original_text": original["text"],
             "author": translated["author"],
-            "language": "en",
-            "source_url": original.get("source_url")
+            "language": "ru",
+            "source_url": original.get("source_url"),
         }
 
         save_quote(quote, source_id)
@@ -113,36 +118,56 @@ async def translate_and_save(batch, source_id, saved_ids):
         saved += 1
 
     print(f"Сохранено в базе: {saved}")
-
     await asyncio.sleep(GEMINI_DELAY)
-
     return saved
 
 
+def export_archive():
+    quotes = get_quote_archive(limit=TARGET_QUOTES)
+
+    if len(quotes) != TARGET_QUOTES:
+        raise RuntimeError(
+            f"Архив не будет опубликован: найдено {len(quotes)} "
+            f"из {TARGET_QUOTES} цитат."
+        )
+
+    archive = {
+        "status": "ok",
+        "requested_days": 30,
+        "hours_per_day": 24,
+        "requested_quotes": TARGET_QUOTES,
+        "count": len(quotes),
+        "complete": True,
+        "quotes": quotes,
+    }
+
+    temporary_path = ARCHIVE_PATH.with_suffix(".json.tmp")
+    temporary_path.write_text(
+        json.dumps(archive, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temporary_path.replace(ARCHIVE_PATH)
+    print(f"Новый архив опубликован локально: {len(quotes)} цитат.")
+
 
 async def main():
+    init_db()
     source = get_drivebird_source()
     source_id = source["id"]
     api_url = source["api_url"]
-
     saved_ids = get_saved_ids(source_id)
 
     print("=" * 45)
-    print("DAILYWISDOM — BUILD ARCHIVE")
+    print("DAILYWISDOM — BUILD FRESH ARCHIVE")
     print("=" * 45)
     print(f"Источник: {source['name']}")
-    print(f"Уже сохранено: {len(saved_ids)}")
+    print(f"Уже сохранено в этом запуске: {len(saved_ids)}")
     print(f"Цель: {TARGET_QUOTES}")
     print("=" * 45)
-
-    if len(saved_ids) >= TARGET_QUOTES:
-        print("Библиотека уже заполнена!")
-        return
 
     pending = []
     saved_this_run = 0
     seen_ids = set(saved_ids)
-
     request_count = 0
     empty_batches = 0
     max_requests = 100
@@ -153,37 +178,29 @@ async def main():
         and empty_batches < 12
     ):
         request_count += 1
-
         print(
             f"\nDriveBird: запрос {request_count}, "
             f"в базе {len(saved_ids)}/{TARGET_QUOTES}"
         )
 
         try:
-            quotes = await get_random_quotes(
-                api_url,
-                count=FETCH_SIZE
-            )
-
+            quotes = await get_random_quotes(api_url, count=FETCH_SIZE)
         except Exception as error:
             print(f"Ошибка DriveBird: {error}")
             await asyncio.sleep(15)
             continue
 
         new_quotes = []
-
         for quote in quotes:
-            external_id = quote.get("external_id")
+            external_id = str(quote.get("external_id", "")).strip()
+            text = quote.get("text", "")
 
-            if not external_id:
+            if not external_id or external_id in seen_ids:
+                continue
+            if not isinstance(text, str) or not text.strip():
                 continue
 
-            if external_id in seen_ids:
-                continue
-
-            if not quote.get("text", "").strip():
-                continue
-
+            quote["external_id"] = external_id
             seen_ids.add(external_id)
             new_quotes.append(quote)
 
@@ -197,58 +214,38 @@ async def main():
         empty_batches = 0
         pending.extend(new_quotes)
 
-        # Переводим полные пакеты по 20 записей.
         while (
             len(pending) >= TRANSLATION_BATCH_SIZE
             and len(saved_ids) < TARGET_QUOTES
         ):
             batch = pending[:TRANSLATION_BATCH_SIZE]
             pending = pending[TRANSLATION_BATCH_SIZE:]
+            batch = batch[:TARGET_QUOTES - len(saved_ids)]
 
-            remaining = TARGET_QUOTES - len(saved_ids)
-            batch = batch[:remaining]
-
-            saved = await translate_and_save(
-                batch,
-                source_id,
-                saved_ids
-            )
-
+            saved = await translate_and_save(batch, source_id, saved_ids)
             saved_this_run += saved
-
-            print(
-                f"Общий прогресс: "
-                f"{len(saved_ids)}/{TARGET_QUOTES}"
-            )
+            print(f"Общий прогресс: {len(saved_ids)}/{TARGET_QUOTES}")
 
         await asyncio.sleep(DRIVEBIRD_DELAY)
 
-    # Сохраняем последний неполный пакет.
     if pending and len(saved_ids) < TARGET_QUOTES:
-        remaining = TARGET_QUOTES - len(saved_ids)
-        batch = pending[:remaining]
-
-        saved = await translate_and_save(
-            batch,
-            source_id,
-            saved_ids
-        )
-
+        batch = pending[:TARGET_QUOTES - len(saved_ids)]
+        saved = await translate_and_save(batch, source_id, saved_ids)
         saved_this_run += saved
 
     print("\n" + "=" * 45)
-    print("ЗАГРУЗКА ЗАВЕРШЕНА")
+    print("СБОР ЗАВЕРШЁН")
     print(f"Всего в базе: {len(saved_ids)}/{TARGET_QUOTES}")
     print(f"Добавлено за запуск: {saved_this_run}")
     print("=" * 45)
 
-    if len(saved_ids) < TARGET_QUOTES:
-        print(
-            "Библиотека пока неполная. "
-            "Можно запустить скрипт повторно."
+    if len(saved_ids) != TARGET_QUOTES:
+        raise RuntimeError(
+            "Не удалось собрать полный архив. "
+            "Существующий quotes_archive.json оставлен без изменений."
         )
-    else:
-        print("Все 720 цитат успешно сохранены!")
+
+    export_archive()
 
 
 if __name__ == "__main__":
