@@ -60,6 +60,22 @@ def init_db():
             )
         """)
 
+        # Новая база советов
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS advice (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                external_id TEXT UNIQUE,
+                text TEXT NOT NULL,
+                reply TEXT NOT NULL DEFAULT 'Совет',
+                source_url TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+
+# -------------------------
+# СТАРАЯ СИСТЕМА ЦИТАТ
+# -------------------------
 
 def save_quote(quote: dict, source_id: int):
     with get_connection() as db:
@@ -169,6 +185,81 @@ def get_quote_archive(limit: int = 720):
                 source_url,
                 created_at
             FROM quotes
+            WHERE text IS NOT NULL
+              AND TRIM(text) != ''
+            ORDER BY id ASC
+            LIMIT ?
+            """,
+            (limit,)
+        ).fetchall()
+
+    return [dict(row) for row in rows]
+
+
+# -------------------------
+# НОВАЯ СИСТЕМА СОВЕТОВ
+# -------------------------
+
+def save_advice(advice: dict):
+    with get_connection() as db:
+        external_id = advice.get("external_id")
+
+        if external_id is not None:
+            existing = db.execute(
+                "SELECT id FROM advice WHERE external_id = ?",
+                (external_id,)
+            ).fetchone()
+
+            if existing:
+                db.execute(
+                    """
+                    UPDATE advice
+                    SET text = ?,
+                        reply = ?,
+                        source_url = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        advice["text"],
+                        advice.get("reply") or "Совет",
+                        advice.get("source_url"),
+                        existing["id"]
+                    )
+                )
+                return existing["id"], False
+
+        cursor = db.execute(
+            """
+            INSERT INTO advice (
+                external_id,
+                text,
+                reply,
+                source_url
+            )
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                external_id,
+                advice["text"],
+                advice.get("reply") or "Совет",
+                advice.get("source_url")
+            )
+        )
+
+        return cursor.lastrowid, True
+
+
+def get_advice_archive(limit: int = 10000):
+    with get_connection() as db:
+        rows = db.execute(
+            """
+            SELECT
+                id,
+                text,
+                reply,
+                source_url,
+                created_at
+            FROM advice
             WHERE text IS NOT NULL
               AND TRIM(text) != ''
             ORDER BY id ASC
