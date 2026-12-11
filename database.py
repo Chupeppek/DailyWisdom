@@ -1,14 +1,18 @@
 
+import os
 import sqlite3
 import unicodedata
 from pathlib import Path
+
+import psycopg
+from psycopg.rows import dict_row
 
 
 DB_PATH = Path(__file__).parent / "data" / "dailywisdom.db"
 
 
 # =====================================================
-# ПОДКЛЮЧЕНИЕ К БАЗЕ
+# SQLITE — СТАРАЯ СИСТЕМА ЦИТАТ
 # =====================================================
 
 def get_connection():
@@ -21,15 +25,26 @@ def get_connection():
 
 
 # =====================================================
+# NEON — POSTGRESQL
+# =====================================================
+
+def get_pg_connection():
+    database_url = os.getenv("DATABASE_URL")
+
+    if not database_url:
+        raise RuntimeError("DATABASE_URL не настроен в Render")
+
+    return psycopg.connect(
+        database_url,
+        row_factory=dict_row
+    )
+
+
+# =====================================================
 # НОРМАЛИЗАЦИЯ СОВЕТОВ
 # =====================================================
 
 def normalize_advice_text(text: str) -> str:
-    """
-    Убирает различия в регистре, пробелах и пунктуации.
-    Используется для поиска повторяющихся советов.
-    """
-
     text = unicodedata.normalize("NFC", text)
     text = text.casefold()
 
@@ -40,16 +55,12 @@ def normalize_advice_text(text: str) -> str:
 
 
 # =====================================================
-# ИНИЦИАЛИЗАЦИЯ БАЗЫ
+# SQLITE — ИНИЦИАЛИЗАЦИЯ СТАРЫХ ТАБЛИЦ
 # =====================================================
 
 def init_db():
 
     with get_connection() as db:
-
-        # -------------------------
-        # ИСТОЧНИКИ ЦИТАТ
-        # -------------------------
 
         db.execute("""
             CREATE TABLE IF NOT EXISTS sources (
@@ -62,10 +73,6 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-
-        # -------------------------
-        # ЦИТАТЫ
-        # -------------------------
 
         db.execute("""
             CREATE TABLE IF NOT EXISTS quotes (
@@ -82,10 +89,6 @@ def init_db():
             )
         """)
 
-        # -------------------------
-        # ИСТОРИЯ ЦИТАТ
-        # -------------------------
-
         db.execute("""
             CREATE TABLE IF NOT EXISTS quote_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -94,10 +97,6 @@ def init_db():
                 FOREIGN KEY (quote_id) REFERENCES quotes(id)
             )
         """)
-
-        # -------------------------
-        # ЕЖЕЧАСОВЫЕ ЦИТАТЫ
-        # -------------------------
 
         db.execute("""
             CREATE TABLE IF NOT EXISTS hourly_quotes (
@@ -108,67 +107,258 @@ def init_db():
             )
         """)
 
-        # -------------------------
-        # СОВЕТЫ
-        # -------------------------
+    # Инициализируем Neon.
+    init_pg_db()
+
+
+# =====================================================
+# NEON — ИНИЦИАЛИЗАЦИЯ ТАБЛИЦ
+# =====================================================
+
+def init_pg_db():
+
+    with get_pg_connection() as db:
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS sources (
+                id BIGSERIAL PRIMARY KEY,
+                name TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                api_url TEXT NOT NULL,
+                language TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
         db.execute("""
             CREATE TABLE IF NOT EXISTS advice (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id BIGSERIAL PRIMARY KEY,
                 external_id TEXT UNIQUE,
                 text TEXT NOT NULL,
+                normalized_text TEXT NOT NULL UNIQUE,
                 reply TEXT NOT NULL DEFAULT 'Совет',
                 source_url TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
-        # -------------------------
-        # МИГРАЦИЯ СТАРОЙ БАЗЫ
-        # -------------------------
-
-        columns = {
-            row["name"]
-            for row in db.execute(
-                "PRAGMA table_info(advice)"
-            ).fetchall()
-        }
-
-        if "normalized_text" not in columns:
-            db.execute("""
-                ALTER TABLE advice
-                ADD COLUMN normalized_text TEXT
-            """)
-
-        # Заполняем нормализованные тексты
-        # для ранее сохранённых советов.
-
-        rows = db.execute("""
-            SELECT id, text
-            FROM advice
-            WHERE normalized_text IS NULL
-        """).fetchall()
-
-        for row in rows:
-            db.execute("""
-                UPDATE advice
-                SET normalized_text = ?
-                WHERE id = ?
-            """, (
-                normalize_advice_text(row["text"]),
-                row["id"]
-            ))
-
-        # Индекс ускоряет поиск повторов.
         db.execute("""
             CREATE INDEX IF NOT EXISTS
-            idx_advice_normalized_text
-            ON advice(normalized_text)
+            idx_advice_created_at
+            ON advice(created_at)
         """)
+
+    # Переносим источники из старой SQLite,
+    # только если таблица Neon ещё пустая.
+
+    with get_pg_connection() as pg:
+
+        source_count = pg.execute(
+            "SELECT COUNT(*) AS total FROM sources"
+        ).fetchone()["total"]
+
+        if source_count == 0:
+
+            with get_connection() as sqlite_db:
+
+                old_sources = sqlite_db.execute(
+                    "SELECT * FROM sources ORDER BY id"
+                ).fetchall()
+
+            for source in old_sources:
+
+                with get_pg_connection() as pg_insert:
+
+                    pg_insert.execute(
+                        """
+                        INSERT INTO sources (
+                            id,
+                            name,
+                            source_type,
+                            api_url,
+                            language,
+                            enabled,
+                            created_at
+                        )
+                        VALUES (
+                            %s, %s, %s, %s, %s, %s, %s
+                        )
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        (
+                            source["id"],
+                            source["name"],
+                            source["source_type"],
+                            source["api_url"],
+                            source["language"],
+                            source["enabled"],
+                            source["created_at"]
+                        )
+                    )
+
+    # Синхронизируем последовательность ID.
+    with get_pg_connection() as pg:
+
+        pg.execute("""
+            SELECT setval(
+                pg_get_serial_sequence('sources', 'id'),
+                COALESCE((SELECT MAX(id) FROM sources), 1),
+                EXISTS(SELECT 1 FROM sources)
+            )
+        """)
+
+        pg_sources = pg.execute(
+            "SELECT * FROM sources ORDER BY id"
+        ).fetchall()
+
+    # SQLite сохраняет совместимые копии источников
+    # для старых цитат и их связей.
+
+    with get_connection() as sqlite_db:
+
+        for source in pg_sources:
+
+            sqlite_db.execute(
+                """
+                INSERT OR REPLACE INTO sources (
+                    id,
+                    name,
+                    source_type,
+                    api_url,
+                    language,
+                    enabled,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    source["id"],
+                    source["name"],
+                    source["source_type"],
+                    source["api_url"],
+                    source["language"],
+                    source["enabled"],
+                    source["created_at"]
+                )
+            )
 
 
 # =====================================================
-# СТАРАЯ СИСТЕМА ЦИТАТ
+# ИСТОЧНИКИ — NEON
+# =====================================================
+
+def get_sources():
+
+    with get_pg_connection() as db:
+
+        rows = db.execute(
+            "SELECT * FROM sources ORDER BY id DESC"
+        ).fetchall()
+
+    return rows
+
+
+def get_source(source_id: int):
+
+    with get_pg_connection() as db:
+
+        return db.execute(
+            "SELECT * FROM sources WHERE id = %s",
+            (source_id,)
+        ).fetchone()
+
+
+def add_source(
+    name: str,
+    api_url: str,
+    source_type: str,
+    language: str
+):
+
+    with get_pg_connection() as db:
+
+        source = db.execute(
+            """
+            INSERT INTO sources (
+                name,
+                api_url,
+                source_type,
+                language
+            )
+            VALUES (%s, %s, %s, %s)
+            RETURNING *
+            """,
+            (
+                name.strip(),
+                api_url.strip(),
+                source_type,
+                language
+            )
+        ).fetchone()
+
+    # Обновляем локальную копию для старых цитат.
+
+    with get_connection() as sqlite_db:
+
+        sqlite_db.execute(
+            """
+            INSERT OR REPLACE INTO sources (
+                id, name, source_type, api_url,
+                language, enabled, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                source["id"],
+                source["name"],
+                source["source_type"],
+                source["api_url"],
+                source["language"],
+                source["enabled"],
+                source["created_at"]
+            )
+        )
+
+    return source["id"]
+
+
+def toggle_source(source_id: int):
+
+    with get_pg_connection() as db:
+
+        source = db.execute(
+            """
+            UPDATE sources
+            SET enabled = CASE
+                WHEN enabled = 1 THEN 0
+                ELSE 1
+            END
+            WHERE id = %s
+            RETURNING *
+            """,
+            (source_id,)
+        ).fetchone()
+
+    if source is None:
+        return False
+
+    with get_connection() as sqlite_db:
+
+        sqlite_db.execute(
+            """
+            UPDATE sources
+            SET enabled = ?
+            WHERE id = ?
+            """,
+            (source["enabled"], source_id)
+        )
+
+    return True
+
+
+# =====================================================
+# СТАРАЯ СИСТЕМА ЦИТАТ — SQLITE
 # =====================================================
 
 def save_quote(quote: dict, source_id: int):
@@ -306,17 +496,10 @@ def get_quote_archive(limit: int = 720):
 
 
 # =====================================================
-# НОВАЯ СИСТЕМА СОВЕТОВ RANDOMES
+# СОВЕТЫ RANDOMES — NEON
 # =====================================================
 
 def save_advice(advice: dict):
-    """
-    Сохраняет совет, если его ещё нет в базе.
-
-    Возвращает:
-        (id, True)  — новый совет сохранён.
-        (id, False) — такой совет уже существует.
-    """
 
     text = advice.get("text", "")
 
@@ -335,88 +518,66 @@ def save_advice(advice: dict):
 
     external_id = advice.get("external_id")
 
-    with get_connection() as db:
+    with get_pg_connection() as db:
 
-        # Проверяем внешний ID.
+        result = db.execute(
+            """
+            INSERT INTO advice (
+                external_id,
+                text,
+                normalized_text,
+                reply,
+                source_url
+            )
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT DO NOTHING
+            RETURNING id
+            """,
+            (
+                external_id,
+                text,
+                normalized,
+                advice.get("reply") or "Совет",
+                advice.get("source_url")
+            )
+        ).fetchone()
+
+        if result:
+            return result["id"], True
+
+        existing = None
+
         if external_id is not None:
 
             existing = db.execute(
                 """
-                SELECT id
-                FROM advice
-                WHERE external_id = ?
+                SELECT id FROM advice
+                WHERE external_id = %s
                 """,
                 (external_id,)
             ).fetchone()
 
-            if existing:
-                return existing["id"], False
+        if existing is None:
 
-        # Проверяем совпадение текста.
-        existing = db.execute(
-            """
-            SELECT id
-            FROM advice
-            WHERE normalized_text = ?
-            LIMIT 1
-            """,
-            (normalized,)
-        ).fetchone()
+            existing = db.execute(
+                """
+                SELECT id FROM advice
+                WHERE normalized_text = %s
+                """,
+                (normalized,)
+            ).fetchone()
 
         if existing:
             return existing["id"], False
 
-        # Добавляем новый совет.
-        try:
-            cursor = db.execute(
-                """
-                INSERT INTO advice (
-                    external_id,
-                    text,
-                    normalized_text,
-                    reply,
-                    source_url
-                )
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    external_id,
-                    text,
-                    normalized,
-                    advice.get("reply") or "Совет",
-                    advice.get("source_url")
-                )
-            )
-
-            return cursor.lastrowid, True
-
-        except sqlite3.IntegrityError:
-
-            # Например, если внешний ID уже успел
-            # сохраниться параллельным запросом.
-            if external_id is not None:
-
-                existing = db.execute(
-                    """
-                    SELECT id
-                    FROM advice
-                    WHERE external_id = ?
-                    """,
-                    (external_id,)
-                ).fetchone()
-
-                if existing:
-                    return existing["id"], False
-
-            raise
+        raise RuntimeError(
+            "Не удалось сохранить совет в Neon"
+        )
 
 
 def get_advice_archive(limit: int = 720):
-    """
-    Возвращает архив уникальных советов.
-    """
 
-    with get_connection() as db:
+    with get_pg_connection() as db:
 
         rows = db.execute(
             """
@@ -430,20 +591,17 @@ def get_advice_archive(limit: int = 720):
             WHERE text IS NOT NULL
               AND TRIM(text) != ''
             ORDER BY id ASC
-            LIMIT ?
+            LIMIT %s
             """,
             (limit,)
         ).fetchall()
 
-    return [dict(row) for row in rows]
+    return rows
 
 
 def get_advice_count():
-    """
-    Возвращает количество сохранённых советов.
-    """
 
-    with get_connection() as db:
+    with get_pg_connection() as db:
 
         result = db.execute(
             "SELECT COUNT(*) AS total FROM advice"
@@ -461,5 +619,5 @@ if __name__ == "__main__":
     init_db()
 
     print("Database initialized successfully!")
-    print(f"Database: {DB_PATH}")
-    print(f"Advice count: {get_advice_count()}")
+    print(f"SQLite database: {DB_PATH}")
+    print(f"Neon advice count: {get_advice_count()}")
