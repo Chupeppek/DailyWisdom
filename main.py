@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 import json
 import os
 from pathlib import Path
+from fastapi.middleware.cors import CORSMiddleware
 
 from fastapi import FastAPI, Form
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
@@ -23,6 +24,13 @@ from translation import translate_to_russian, translate_author_to_russian
 app = FastAPI(
     title="DailyWisdom API",
     version="1.0.0"
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "OPTIONS"],
+    allow_headers=["*"],
 )
 
 # На Render админка закрыта по умолчанию.
