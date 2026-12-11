@@ -21,7 +21,11 @@ def get_api_key():
     return key
 
 
-async def generate_gemini(prompt: str, json_mode: bool = False):
+async def generate_gemini(
+    prompt: str,
+    json_mode: bool = False,
+    temperature: temperature
+):
     headers = {
         "x-goog-api-key": get_api_key(),
         "Content-Type": "application/json"
@@ -243,3 +247,46 @@ async def translate_quotes_batch(quotes: list):
         raise RuntimeError("Не все цитаты получили переводы")
 
     return [by_index[i] for i in range(len(source))]
+
+
+async def generate_advice_reply(advice: str) -> str:
+    """
+    Создаёт короткий комичный ответ на совет.
+    При ошибке возвращает обычное слово 'Совет'.
+    """
+
+    if not advice or not advice.strip():
+        return "Совет"
+
+    prompt = f"""
+Ты — автор коротких, неожиданных и смешных реплик.
+
+Тебе показывают случайный жизненный совет.
+Придумай к нему короткий комичный ответ.
+
+Правила:
+- Ответ на русском языке.
+- Желательно 3–12 слов.
+- Юмор должен быть неожиданным, немного абсурдным.
+- Не пересказывай сам совет.
+- Не объясняй шутку.
+- Не добавляй кавычки.
+- Не используй оскорбления.
+- Не поддерживай опасные действия.
+- Верни только одну реплику.
+
+Совет:
+{advice}
+"""
+
+    try:
+        result = await generate_gemini(
+            prompt,
+            temperature=0.9
+        )
+
+        return result.strip() or "Совет"
+
+    except Exception:
+        return "Совет"
+
