@@ -21,10 +21,11 @@ def get_api_key():
     return key
 
 
+
 async def generate_gemini(
     prompt: str,
     json_mode: bool = False,
-    temperature: temperature
+    temperature: float = 0.2
 ):
     headers = {
         "x-goog-api-key": get_api_key(),
@@ -32,7 +33,7 @@ async def generate_gemini(
     }
 
     generation_config = {
-        "temperature": 0.2
+        "temperature": temperature
     }
 
     if json_mode:
@@ -69,6 +70,7 @@ async def generate_gemini(
         raise RuntimeError("Gemini вернул пустой ответ")
 
     return result.strip()
+
 
 
 async def translate_to_russian(text: str):
