@@ -11,6 +11,7 @@ from fastapi import FastAPI, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 
+
 from database import (
     get_connection,
     init_db,
@@ -22,7 +23,12 @@ from database import (
     get_advice_archive,
     get_advice_count,
     normalize_advice_text,
+    get_sources,
+    get_source,
+    add_source as db_add_source,
+    toggle_source as db_toggle_source,
 )
+
 
 from sources.drivebird import get_random_quote
 from sources.randomes import get_random_advice
@@ -122,17 +128,16 @@ async def refresh_hourly_quote():
     if existing:
         return
 
-    with get_connection() as db:
+    sources = get_sources()
 
-        source = db.execute(
-            """
-            SELECT * FROM sources
-            WHERE enabled = 1
-              AND source_type = 'json'
-            ORDER BY id ASC
-            LIMIT 1
-            """
-        ).fetchone()
+    source = next(
+        (
+            item for item in sources
+            if item["enabled"] == 1
+            and item["source_type"] == "json"
+        ),
+        None
+    )
 
     if source is None:
         print("DailyWisdom: нет активного источника цитат")
@@ -585,11 +590,7 @@ async def advice_archive():
 @app.get("/admin", response_class=HTMLResponse)
 async def admin():
 
-    with get_connection() as db:
-
-        sources = db.execute(
-            "SELECT * FROM sources ORDER BY id DESC"
-        ).fetchall()
+    sources = get_sources()
 
     rows = ""
 
@@ -753,21 +754,12 @@ async def add_source(
     language: str = Form(...)
 ):
 
-    with get_connection() as db:
-
-        db.execute(
-            """
-            INSERT INTO sources
-            (name, api_url, source_type, language)
-            VALUES (?, ?, ?, ?)
-            """,
-            (
-                name.strip(),
-                api_url.strip(),
-                source_type,
-                language
-            )
-        )
+    db_add_source(
+        name=name,
+        api_url=api_url,
+        source_type=source_type,
+        language=language
+    )
 
     return RedirectResponse(
         "/admin",
@@ -778,19 +770,7 @@ async def add_source(
 @app.get("/admin/sources/{source_id}/toggle")
 async def toggle_source(source_id: int):
 
-    with get_connection() as db:
-
-        db.execute(
-            """
-            UPDATE sources
-            SET enabled = CASE
-                WHEN enabled = 1 THEN 0
-                ELSE 1
-            END
-            WHERE id = ?
-            """,
-            (source_id,)
-        )
+    db_toggle_source(source_id)
 
     return RedirectResponse(
         "/admin",
@@ -805,12 +785,7 @@ async def toggle_source(source_id: int):
 @app.get("/admin/sources/{source_id}/test")
 async def test_source(source_id: int):
 
-    with get_connection() as db:
-
-        source = db.execute(
-            "SELECT * FROM sources WHERE id = ?",
-            (source_id,)
-        ).fetchone()
+    source = get_source(source_id)
 
     if source is None:
 
@@ -920,12 +895,7 @@ async def test_source(source_id: int):
 )
 async def test_source_page(source_id: int):
 
-    with get_connection() as db:
-
-        source = db.execute(
-            "SELECT id FROM sources WHERE id = ?",
-            (source_id,)
-        ).fetchone()
+    source = get_source(source_id)
 
     if source is None:
 
