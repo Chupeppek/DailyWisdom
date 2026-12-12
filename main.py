@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 
 from database import (
     get_connection,
+    get_pg_connection,
     init_db,
     save_quote,
     get_hourly_quote,
@@ -31,7 +32,9 @@ from database import (
 
 
 from sources.drivebird import get_random_quote
-from sources.randomes import get_random_advice
+from sources.advice_slip import (
+    get_random_advice as get_random_slip_advice
+)
 
 from translation import (
     translate_to_russian,
@@ -232,7 +235,7 @@ async def hourly_scheduler():
 
 
 # =====================================================
-# НОВАЯ СИСТЕМА СОВЕТОВ RANDOMES
+# СИСТЕМА СОВЕТОВ ADVICE SLIP
 # =====================================================
 
 async def collect_one_advice():
@@ -242,153 +245,129 @@ async def collect_one_advice():
         current_count = get_advice_count()
 
         if current_count >= ADVICE_TARGET:
-
             print(
                 "DailyWisdom: архив уже заполнен:",
                 current_count
             )
-
             return
 
         try:
+            # 1. Получаем случайный совет из Advice Slip.
+            slip = await get_random_slip_advice()
 
-            # 1. Получаем совет из Randomes.
+            original_text = slip["advice"].strip()
+            external_id = f"advice-slip:{slip['id']}"
 
-            advice_text = await get_random_advice()
+            if not original_text:
+                raise RuntimeError("Advice Slip вернул пустой совет")
 
-            advice_text = advice_text.strip()
-
-            if not advice_text:
-                raise RuntimeError(
-                    "Randomes вернул пустой совет"
-                )
-
-            # 2. Проверяем уникальность ДО обращения к Gemini.
-
-            normalized = normalize_advice_text(
-                advice_text
-            )
-
-            if not normalized:
-                raise RuntimeError(
-                    "Randomes вернул некорректный текст"
-                )
-
-            with get_connection() as db:
-
+            # 2. Проверяем ID непосредственно в Neon.
+            # Советы хранятся в PostgreSQL, не в SQLite.
+            with get_pg_connection() as db:
                 existing = db.execute(
                     """
                     SELECT id
                     FROM advice
-                    WHERE normalized_text = ?
+                    WHERE external_id = %s
                     LIMIT 1
                     """,
-                    (normalized,)
+                    (external_id,)
                 ).fetchone()
 
             if existing:
-
                 print(
-                    "DailyWisdom: повторный совет пропущен. "
-                    f"ID: {existing['id']}"
+                    "DailyWisdom: повтор Advice Slip пропущен. "
+                    f"Внешний ID: {external_id}, "
+                    f"ID в базе: {existing['id']}"
                 )
-
                 return
 
-            # 3. Генерируем комичный ответ Gemini.
+            # 3. Переводим оригинальный английский совет на русский.
+            translated_text = await translate_to_russian(
+                original_text
+            )
 
+            if not translated_text or not translated_text.strip():
+                raise RuntimeError("Gemini вернул пустой перевод")
+
+            translated_text = translated_text.strip()
+
+            # 4. Генерируем комичный ответ уже к русскому переводу.
             try:
-
                 reply = await generate_advice_reply(
-                    advice_text
+                    translated_text
                 )
-
-                if not reply:
-                    reply = "Совет"
-
+                reply = reply.strip() if reply else "Совет"
             except Exception as error:
-
                 print(
-                    "DailyWisdom: ошибка Gemini:",
-                    error
+                    "DailyWisdom: ошибка генерации ответа Gemini:",
+                    repr(error)
                 )
-
                 reply = "Совет"
 
-            # 4. Сохраняем совет.
-
+            # 5. Сохраняем в Neon.
+            # save_advice дополнительно защищает от одинакового
+            # нормализованного текста, даже если у него другой Slip ID.
             advice_id, is_new = save_advice(
                 {
-                    "text": advice_text,
-                    "reply": reply,
+                    "external_id": external_id,
+                    "text": translated_text,
+                    "reply": reply or "Совет",
                     "source_url": (
-                        "https://randomes.top/random-advice/"
+                        "https://api.adviceslip.com/advice/"
+                        f"{slip['id']}"
                     )
                 }
             )
 
             if is_new:
-
                 new_count = get_advice_count()
 
                 print(
-                    f"DailyWisdom: новый совет сохранён. "
-                    f"ID: {advice_id}, "
-                    f"Ответ: {reply}, "
+                    "DailyWisdom: новый совет сохранён! "
+                    f"Slip ID: {slip['id']}, "
+                    f"DB ID: {advice_id}, "
                     f"Всего: {new_count}/{ADVICE_TARGET}"
                 )
-
             else:
-
                 print(
-                    "DailyWisdom: повторный совет "
-                    "не сохранён."
+                    "DailyWisdom: совет уже есть в Neon, "
+                    f"Slip ID: {slip['id']}"
                 )
 
         except Exception as error:
-
             print(
-                "DailyWisdom: ошибка получения совета:",
-                error
+                "DailyWisdom: ошибка получения/сохранения совета:",
+                repr(error)
             )
 
 
 async def advice_scheduler():
 
-    print("DailyWisdom: запуск сбора советов")
+    print("DailyWisdom: запуск сбора советов из Advice Slip")
 
     while True:
 
         current_count = get_advice_count()
 
         if current_count >= ADVICE_TARGET:
-
             print(
                 "DailyWisdom: сбор завершён! "
                 f"Получено {current_count} советов."
             )
-
             return
-
-        # Пытаемся получить один новый совет.
 
         await collect_one_advice()
 
         current_count = get_advice_count()
 
         if current_count >= ADVICE_TARGET:
-
             print(
                 "DailyWisdom: архив из 720 советов готов!"
             )
-
             return
 
-        # Ждём перед следующей попыткой.
-
-        await asyncio.sleep(
-            ADVICE_COLLECT_INTERVAL
-        )
+        await asyncio.sleep(ADVICE_COLLECT_INTERVAL)
 
 
 # =====================================================
@@ -662,7 +641,7 @@ async def admin():
 
         <h1>DailyWisdom</h1>
 
-        <h2>Система советов Randomes</h2>
+        <h2>Система советов Advice Slip</h2>
 
         <p>
             Собрано советов:
