@@ -72,7 +72,7 @@ ADVICE_TARGET = 720
 
 # Интервал между попытками получения советов.
 ADVICE_COLLECT_INTERVAL = int(
-    os.getenv("ADVICE_COLLECT_INTERVAL", "60")
+    os.getenv("ADVICE_COLLECT_INTERVAL", "10")
 )
 
 ARCHIVE_PATH = Path(__file__).parent / "quotes_archive.json"
