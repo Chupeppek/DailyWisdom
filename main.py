@@ -22,6 +22,7 @@ from database import (
     save_hourly_quote,
     get_quote_archive,
     save_advice,
+    advice_exists,
     get_advice_archive,
     get_advice_count,
     normalize_advice_text,
@@ -381,6 +382,15 @@ async def collect_one_advice():
                     category=category,
                     recent_texts=recent_texts
                 )
+
+                # Не тратим второй запрос Gemini на точный повтор.
+                if advice_exists(advice_text):
+                    print(
+                        "DailyWisdom: точный повтор найден до генерации ответа; "
+                        f"попытка {attempt}/3 пропущена."
+                    )
+                    recent_texts.append(advice_text)
+                    continue
 
                 reply = await generate_advice_reply(advice_text)
 
