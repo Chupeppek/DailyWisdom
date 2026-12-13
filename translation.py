@@ -2,10 +2,13 @@
 import os
 import json
 import re
+import asyncio
 import httpx
 
 
-MODEL = "gemini-3.5-flash-lite"
+# Можно переопределить в Render через GEMINI_MODEL.
+# 3.1 Flash-Lite — отдельная модель с собственными лимитами.
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 GEMINI_URL = (
     f"https://generativelanguage.googleapis.com/v1beta/"
     f"models/{MODEL}:generateContent"
@@ -20,6 +23,58 @@ def get_api_key():
 
     return key
 
+
+
+def _duration_seconds(value):
+    """Разбирает длительности Google API вида '12s' или '1.5m'."""
+    if not isinstance(value, str):
+        return None
+
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h)\s*", value)
+    if not match:
+        return None
+
+    amount = float(match.group(1))
+    unit = match.group(2)
+    factor = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}[unit]
+    return amount * factor
+
+
+def _get_retry_delay(response, attempt, is_rate_limit):
+    """Учитывает Retry-After и RetryInfo/quotaResetDelay из ответа Gemini."""
+    delays = []
+
+    retry_after = response.headers.get("Retry-After")
+    if retry_after:
+        try:
+            delays.append(float(retry_after))
+        except ValueError:
+            parsed = _duration_seconds(retry_after)
+            if parsed is not None:
+                delays.append(parsed)
+
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+
+    error = body.get("error", {}) if isinstance(body, dict) else {}
+    for detail in error.get("details", []) if isinstance(error, dict) else []:
+        if not isinstance(detail, dict):
+            continue
+
+        parsed = _duration_seconds(detail.get("retryDelay"))
+        if parsed is not None:
+            delays.append(parsed)
+
+        metadata = detail.get("metadata", {})
+        if isinstance(metadata, dict):
+            parsed = _duration_seconds(metadata.get("quotaResetDelay"))
+            if parsed is not None:
+                delays.append(parsed)
+
+    fallback = min(30 * (2 ** min(attempt, 5)), 900) if is_rate_limit else min(2 ** attempt, 30)
+    return max([fallback, *delays])
 
 
 async def generate_gemini(
@@ -50,14 +105,48 @@ async def generate_gemini(
         "generationConfig": generation_config
     }
 
+    rate_limit_attempt = 0
+    transient_attempt = 0
+
     async with httpx.AsyncClient(timeout=120) as client:
-        response = await client.post(
-            GEMINI_URL,
-            headers=headers,
-            json=payload
-        )
-        response.raise_for_status()
-        data = response.json()
+        while True:
+            response = await client.post(
+                GEMINI_URL,
+                headers=headers,
+                json=payload
+            )
+
+            if response.status_code == 429:
+                delay = _get_retry_delay(
+                    response, rate_limit_attempt, is_rate_limit=True
+                )
+                rate_limit_attempt += 1
+                print(
+                    f"DailyWisdom: Gemini 429 для модели {MODEL}; "
+                    f"повтор через {delay:.0f} сек. "
+                    f"Попытка {rate_limit_attempt}."
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            if response.status_code in (500, 502, 503, 504):
+                transient_attempt += 1
+                if transient_attempt > 5:
+                    response.raise_for_status()
+
+                delay = _get_retry_delay(
+                    response, transient_attempt - 1, is_rate_limit=False
+                )
+                print(
+                    f"DailyWisdom: временная ошибка Gemini "
+                    f"{response.status_code}; повтор через {delay:.0f} сек."
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            response.raise_for_status()
+            data = response.json()
+            break
 
     try:
         result = data["candidates"][0]["content"]["parts"][0]["text"]
@@ -336,7 +425,7 @@ async def generate_daily_advice(
         item.strip()
         for item in (recent_texts or [])
         if isinstance(item, str) and item.strip()
-    ][-40:]
+    ][-12:]
 
     prompt = f"""
 Ты создаёшь короткие подсказки для DailyWisdom — сборника
@@ -361,7 +450,7 @@ async def generate_daily_advice(
 - Не добавляй нумерацию, заголовок, пояснение или кавычки.
 - Не повторяй и не перефразируй примеры из запроса.
 
-Последние советы из коллекции. Не повторяй их смысл,
+Последние 12 советов из коллекции. Не повторяй их смысл,
 формулировки, образы или шутки:
 {json.dumps(recent, ensure_ascii=False)}
 
