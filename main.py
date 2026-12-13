@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import uuid
 
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -32,14 +33,11 @@ from database import (
 
 
 from sources.drivebird import get_random_quote
-from sources.advice_slip import (
-    get_random_advice as get_random_slip_advice
-)
-
 from translation import (
     translate_to_russian,
     translate_author_to_russian,
     generate_advice_reply,
+    generate_daily_advice,
 )
 
 
@@ -72,7 +70,7 @@ ADVICE_TARGET = 720
 
 # Интервал между попытками получения советов.
 ADVICE_COLLECT_INTERVAL = int(
-    os.getenv("ADVICE_COLLECT_INTERVAL", "10")
+    os.getenv("ADVICE_COLLECT_INTERVAL", "50")
 )
 
 ARCHIVE_PATH = Path(__file__).parent / "quotes_archive.json"
@@ -235,8 +233,120 @@ async def hourly_scheduler():
 
 
 # =====================================================
-# СИСТЕМА СОВЕТОВ ADVICE SLIP
+# ГЕНЕРАЦИЯ СОВЕТОВ DAILYWISDOM ЧЕРЕЗ GEMINI
 # =====================================================
+
+# Пропорции применяются только к новым советам Gemini.
+# Уже существующие записи не редактируются и не пересоздаются.
+ADVICE_CATEGORY_WEIGHTS = {
+    "everyday_absurd": 0.45,
+    "useful_ironic": 0.25,
+    "chaos": 0.15,
+    "game_flavor": 0.15,
+}
+
+ADVICE_CATEGORY_NAMES = {
+    "everyday_absurd": "повседневный абсурд",
+    "useful_ironic": "полезный совет с иронией",
+    "chaos": "неожиданный хаос",
+    "game_flavor": "редкие игровые элементы",
+}
+
+
+def get_next_advice_category():
+    """
+    Считает старые записи отдельной неизменяемой коллекцией.
+    Категории и квоты Gemini рассчитываются только для недостающих
+    записей, которые будут добавлены после переключения.
+    """
+
+    with get_pg_connection() as db:
+        rows = db.execute(
+            """
+            SELECT source_url, COUNT(*) AS total
+            FROM advice
+            WHERE source_url LIKE 'dailywisdom://gemini/%'
+            GROUP BY source_url
+            """
+        ).fetchall()
+
+        legacy_row = db.execute(
+            """
+            SELECT COUNT(*) AS total
+            FROM advice
+            WHERE source_url IS NULL
+               OR source_url NOT LIKE 'dailywisdom://gemini/%'
+            """
+        ).fetchone()
+
+    legacy_count = legacy_row["total"]
+    generated_counts = {
+        category: 0
+        for category in ADVICE_CATEGORY_WEIGHTS
+    }
+
+    for row in rows:
+        category = (row["source_url"] or "").rsplit("/", 1)[-1]
+        if category in generated_counts:
+            generated_counts[category] = row["total"]
+
+    generation_target = max(ADVICE_TARGET - legacy_count, 0)
+    generated_total = sum(generated_counts.values())
+
+    if generated_total >= generation_target:
+        return None
+
+    exact_quotas = {
+        category: generation_target * weight
+        for category, weight in ADVICE_CATEGORY_WEIGHTS.items()
+    }
+    quotas = {
+        category: int(value)
+        for category, value in exact_quotas.items()
+    }
+
+    remainder = generation_target - sum(quotas.values())
+    remainder_order = sorted(
+        exact_quotas,
+        key=lambda category: exact_quotas[category] - quotas[category],
+        reverse=True
+    )
+
+    for category in remainder_order[:remainder]:
+        quotas[category] += 1
+
+    deficits = {
+        category: quotas[category] - generated_counts[category]
+        for category in quotas
+    }
+
+    available = [
+        category
+        for category, deficit in deficits.items()
+        if deficit > 0
+    ]
+
+    if not available:
+        return None
+
+    return max(available, key=lambda category: deficits[category])
+
+
+def get_recent_advice_texts(limit=40):
+    with get_pg_connection() as db:
+        rows = db.execute(
+            """
+            SELECT text
+            FROM advice
+            WHERE text IS NOT NULL
+            ORDER BY id DESC
+            LIMIT %s
+            """,
+            (limit,)
+        ).fetchall()
+
+    return [row["text"] for row in rows]
+
 
 async def collect_one_advice():
 
@@ -252,99 +362,72 @@ async def collect_one_advice():
             return
 
         try:
-            # 1. Получаем случайный совет из Advice Slip.
-            slip = await get_random_slip_advice()
+            category = get_next_advice_category()
 
-            original_text = slip["advice"].strip()
-            external_id = f"advice-slip:{slip['id']}"
-
-            if not original_text:
-                raise RuntimeError("Advice Slip вернул пустой совет")
-
-            # 2. Проверяем ID непосредственно в Neon.
-            # Советы хранятся в PostgreSQL, не в SQLite.
-            with get_pg_connection() as db:
-                existing = db.execute(
-                    """
-                    SELECT id
-                    FROM advice
-                    WHERE external_id = %s
-                    LIMIT 1
-                    """,
-                    (external_id,)
-                ).fetchone()
-
-            if existing:
+            if category is None:
                 print(
-                    "DailyWisdom: повтор Advice Slip пропущен. "
-                    f"Внешний ID: {external_id}, "
-                    f"ID в базе: {existing['id']}"
+                    "DailyWisdom: нет оставшейся квоты для генерации; "
+                    "проверьте счётчик и категории."
                 )
                 return
 
-            # 3. Переводим оригинальный английский совет на русский.
-            translated_text = await translate_to_russian(
-                original_text
-            )
+            recent_texts = get_recent_advice_texts()
 
-            if not translated_text or not translated_text.strip():
-                raise RuntimeError("Gemini вернул пустой перевод")
+            # Gemini создаёт совет, затем отдельным запросом
+            # Gemini же пишет короткий ответ-реакцию на него.
+            for attempt in range(1, 4):
 
-            translated_text = translated_text.strip()
-
-            # 4. Генерируем комичный ответ уже к русскому переводу.
-            try:
-                reply = await generate_advice_reply(
-                    translated_text
+                advice_text = await generate_daily_advice(
+                    category=category,
+                    recent_texts=recent_texts
                 )
-                reply = reply.strip() if reply else "Совет"
-            except Exception as error:
-                print(
-                    "DailyWisdom: ошибка генерации ответа Gemini:",
-                    repr(error)
-                )
-                reply = "Совет"
 
-            # 5. Сохраняем в Neon.
-            # save_advice дополнительно защищает от одинакового
-            # нормализованного текста, даже если у него другой Slip ID.
-            advice_id, is_new = save_advice(
-                {
-                    "external_id": external_id,
-                    "text": translated_text,
-                    "reply": reply or "Совет",
-                    "source_url": (
-                        "https://api.adviceslip.com/advice/"
-                        f"{slip['id']}"
+                reply = await generate_advice_reply(advice_text)
+
+                advice_id, is_new = save_advice(
+                    {
+                        "external_id": f"dailywisdom-gemini:{uuid.uuid4().hex}",
+                        "text": advice_text,
+                        "reply": reply,
+                        "source_url": f"dailywisdom://gemini/{category}"
+                    }
+                )
+
+                if is_new:
+                    new_count = get_advice_count()
+
+                    print(
+                        "DailyWisdom: новый совет создан Gemini и сохранён. "
+                        f"Категория: {ADVICE_CATEGORY_NAMES[category]}, "
+                        f"ID: {advice_id}, "
+                        f"Всего: {new_count}/{ADVICE_TARGET}"
                     )
-                }
+                    return
+
+                print(
+                    "DailyWisdom: точный повтор пропущен; "
+                    f"попытка {attempt}/3, категория: {category}"
+                )
+                recent_texts.append(advice_text)
+
+            print(
+                "DailyWisdom: три попытки дали повторяющийся совет; "
+                "в следующем цикле попробуем снова."
             )
-
-            if is_new:
-                new_count = get_advice_count()
-
-                print(
-                    "DailyWisdom: новый совет сохранён! "
-                    f"Slip ID: {slip['id']}, "
-                    f"DB ID: {advice_id}, "
-                    f"Всего: {new_count}/{ADVICE_TARGET}"
-                )
-            else:
-                print(
-                    "DailyWisdom: совет уже есть в Neon, "
-                    f"Slip ID: {slip['id']}"
-                )
 
         except Exception as error:
             print(
-                "DailyWisdom: ошибка получения/сохранения совета:",
+                "DailyWisdom: ошибка генерации/сохранения Gemini:",
                 repr(error)
             )
 
 
 async def advice_scheduler():
 
-    print("DailyWisdom: запуск сбора советов из Advice Slip")
+    print(
+        "DailyWisdom: запуск генератора советов Gemini "
+        "(старые записи сохраняются без изменений)"
+    )
 
     while True:
 
@@ -641,7 +724,7 @@ async def admin():
 
         <h1>DailyWisdom</h1>
 
-        <h2>Система советов Advice Slip</h2>
+        <h2>Генератор советов Gemini</h2>
 
         <p>
             Собрано советов:
