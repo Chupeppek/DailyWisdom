@@ -8,7 +8,7 @@ import httpx
 
 # Можно переопределить в Render через GEMINI_MODEL.
 # 3.1 Flash-Lite — отдельная модель с собственными лимитами.
-MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_URL = (
     f"https://generativelanguage.googleapis.com/v1beta/"
     f"models/{MODEL}:generateContent"
