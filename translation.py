@@ -6,50 +6,80 @@ import asyncio
 import httpx
 
 
-# Можно переопределить в Render через GEMINI_MODEL.
-# 3.1 Flash-Lite — отдельная модель с собственными лимитами.
-MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-GEMINI_URL = (
-    f"https://generativelanguage.googleapis.com/v1beta/"
-    f"models/{MODEL}:generateContent"
+
+# =====================================================
+# GEMINI: ОСНОВНАЯ И РЕЗЕРВНАЯ МОДЕЛИ
+# =====================================================
+
+MODEL = os.getenv(
+    "GEMINI_MODEL",
+    "gemini-3.5-flash-lite"
 )
+
+FALLBACK_MODEL = os.getenv(
+    "GEMINI_FALLBACK_MODEL",
+    "gemini-3.1-flash-lite"
+)
+
+GEMINI_API_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/"
+    "models/{model}:generateContent"
+)
+
+# Время, до которого модель временно недоступна.
+MODEL_COOLDOWNS = {}
 
 
 def get_api_key():
     key = os.getenv("GEMINI_API_KEY")
 
     if not key:
-        raise RuntimeError("Не задана переменная окружения GEMINI_API_KEY")
+        raise RuntimeError(
+            "Не задана переменная окружения GEMINI_API_KEY"
+        )
 
     return key
 
 
-
 def _duration_seconds(value):
-    """Разбирает длительности Google API вида '12s' или '1.5m'."""
+    """Разбирает длительности Google API."""
+
     if not isinstance(value, str):
         return None
 
-    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h)\s*", value)
+    match = re.fullmatch(
+        r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h)\s*",
+        value
+    )
+
     if not match:
         return None
 
     amount = float(match.group(1))
     unit = match.group(2)
-    factor = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}[unit]
+
+    factor = {
+        "ms": 0.001,
+        "s": 1,
+        "m": 60,
+        "h": 3600
+    }[unit]
+
     return amount * factor
 
 
 def _get_retry_delay(response, attempt, is_rate_limit):
-    """Учитывает Retry-After и RetryInfo/quotaResetDelay из ответа Gemini."""
+
     delays = []
 
     retry_after = response.headers.get("Retry-After")
+
     if retry_after:
         try:
             delays.append(float(retry_after))
         except ValueError:
             parsed = _duration_seconds(retry_after)
+
             if parsed is not None:
                 delays.append(parsed)
 
@@ -58,22 +88,37 @@ def _get_retry_delay(response, attempt, is_rate_limit):
     except ValueError:
         body = {}
 
-    error = body.get("error", {}) if isinstance(body, dict) else {}
+    error = body.get("error", {})
+
     for detail in error.get("details", []) if isinstance(error, dict) else []:
+
         if not isinstance(detail, dict):
             continue
 
-        parsed = _duration_seconds(detail.get("retryDelay"))
+        parsed = _duration_seconds(
+            detail.get("retryDelay")
+        )
+
         if parsed is not None:
             delays.append(parsed)
 
         metadata = detail.get("metadata", {})
+
         if isinstance(metadata, dict):
-            parsed = _duration_seconds(metadata.get("quotaResetDelay"))
+
+            parsed = _duration_seconds(
+                metadata.get("quotaResetDelay")
+            )
+
             if parsed is not None:
                 delays.append(parsed)
 
-    fallback = min(30 * (2 ** min(attempt, 5)), 900) if is_rate_limit else min(2 ** attempt, 30)
+    fallback = (
+        min(30 * (2 ** min(attempt, 5)), 900)
+        if is_rate_limit
+        else min(2 ** attempt, 30)
+    )
+
     return max([fallback, *delays])
 
 
@@ -82,6 +127,7 @@ async def generate_gemini(
     json_mode: bool = False,
     temperature: float = 0.2
 ):
+
     headers = {
         "x-goog-api-key": get_api_key(),
         "Content-Type": "application/json"
@@ -105,60 +151,147 @@ async def generate_gemini(
         "generationConfig": generation_config
     }
 
-    rate_limit_attempt = 0
-    transient_attempt = 0
+    models = list(dict.fromkeys([
+        MODEL,
+        FALLBACK_MODEL
+    ]))
 
     async with httpx.AsyncClient(timeout=120) as client:
+
         while True:
-            response = await client.post(
-                GEMINI_URL,
-                headers=headers,
-                json=payload
-            )
 
-            if response.status_code == 429:
-                delay = _get_retry_delay(
-                    response, rate_limit_attempt, is_rate_limit=True
+            now = asyncio.get_running_loop().time()
+
+            available_models = [
+                model
+                for model in models
+                if MODEL_COOLDOWNS.get(model, 0) <= now
+            ]
+
+            # Если обе модели временно недоступны,
+            # ждём ближайшего восстановления.
+            if not available_models:
+
+                next_available = min(
+                    MODEL_COOLDOWNS[model]
+                    for model in models
                 )
-                rate_limit_attempt += 1
+
+                delay = max(
+                    1,
+                    next_available - now
+                )
+
                 print(
-                    f"DailyWisdom: Gemini 429 для модели {MODEL}; "
-                    f"повтор через {delay:.0f} сек. "
-                    f"Попытка {rate_limit_attempt}."
+                    "DailyWisdom: обе модели Gemini "
+                    "временно недоступны. "
+                    f"Ожидание {delay:.0f} сек."
                 )
+
                 await asyncio.sleep(delay)
                 continue
 
-            if response.status_code in (500, 502, 503, 504):
-                transient_attempt += 1
-                if transient_attempt > 5:
-                    response.raise_for_status()
+            for model in available_models:
 
-                delay = _get_retry_delay(
-                    response, transient_attempt - 1, is_rate_limit=False
+                url = GEMINI_API_URL.format(
+                    model=model
                 )
-                print(
-                    f"DailyWisdom: временная ошибка Gemini "
-                    f"{response.status_code}; повтор через {delay:.0f} сек."
-                )
-                await asyncio.sleep(delay)
-                continue
 
-            response.raise_for_status()
-            data = response.json()
-            break
+                try:
 
-    try:
-        result = data["candidates"][0]["content"]["parts"][0]["text"]
-    except (KeyError, IndexError, TypeError):
-        raise RuntimeError(
-            f"Gemini вернул неожиданный ответ: {data}"
-        )
+                    response = await client.post(
+                        url,
+                        headers=headers,
+                        json=payload
+                    )
 
-    if not result or not result.strip():
-        raise RuntimeError("Gemini вернул пустой ответ")
+                except httpx.TransportError as error:
 
-    return result.strip()
+                    MODEL_COOLDOWNS[model] = (
+                        asyncio.get_running_loop().time() + 60
+                    )
+
+                    print(
+                        f"DailyWisdom: ошибка соединения "
+                        f"с {model}: {error}. "
+                        "Переключаемся на другую модель."
+                    )
+
+                    continue
+
+                if response.status_code == 429:
+
+                    delay = _get_retry_delay(
+                        response,
+                        0,
+                        True
+                    )
+
+                    MODEL_COOLDOWNS[model] = (
+                        asyncio.get_running_loop().time() + delay
+                    )
+
+                    print(
+                        f"DailyWisdom: {model} получила 429. "
+                        f"Отключаем её на {delay:.0f} сек."
+                    )
+
+                    continue
+
+                if response.status_code in (
+                    500, 502, 503, 504
+                ):
+
+                    print(
+                        f"DailyWisdom: {model} вернула "
+                        f"{response.status_code}. "
+                        "Пробуем резервную модель."
+                    )
+
+                    MODEL_COOLDOWNS[model] = (
+                        asyncio.get_running_loop().time() + 60
+                    )
+
+                    continue
+
+                # Ошибки авторизации, неправильные запросы
+                # и другие постоянные ошибки не маскируем.
+                response.raise_for_status()
+
+                data = response.json()
+
+                try:
+                    result = (
+                        data["candidates"][0]
+                        ["content"]["parts"][0]["text"]
+                    )
+
+                except (KeyError, IndexError, TypeError):
+                    raise RuntimeError(
+                        f"{model} вернула неожиданный ответ: {data}"
+                    )
+
+                if not result or not result.strip():
+                    raise RuntimeError(
+                        f"{model} вернула пустой ответ"
+                    )
+
+                if model == MODEL:
+                    print(
+                        f"DailyWisdom: ответ получен "
+                        f"от основной модели {model}."
+                    )
+                else:
+                    print(
+                        f"DailyWisdom: резервная модель "
+                        f"{model} успешно выполнила запрос."
+                    )
+
+                return result.strip()
+
+            # Если все доступные модели отказали,
+            # следующий проход проверит время восстановления.
+
 
 
 
