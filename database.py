@@ -499,6 +499,21 @@ def get_quote_archive(limit: int = 720):
 # СОВЕТЫ RANDOMES — NEON
 # =====================================================
 
+def advice_exists(text: str) -> bool:
+    """Проверяет точное совпадение после той же нормализации, что и UNIQUE."""
+    normalized = normalize_advice_text(text)
+    if not normalized:
+        return False
+
+    with get_pg_connection() as db:
+        row = db.execute(
+            "SELECT 1 FROM advice WHERE normalized_text = %s LIMIT 1",
+            (normalized,)
+        ).fetchone()
+
+    return row is not None
+
+
 def save_advice(advice: dict):
 
     text = advice.get("text", "")
