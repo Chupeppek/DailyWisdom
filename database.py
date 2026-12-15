@@ -139,14 +139,59 @@ def init_pg_db():
                 normalized_text TEXT NOT NULL UNIQUE,
                 reply TEXT NOT NULL DEFAULT 'Совет',
                 source_url TEXT,
+                batch_id BIGINT NOT NULL DEFAULT 1,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
+        """)
+
+        db.execute("""
+            ALTER TABLE advice
+            ADD COLUMN IF NOT EXISTS batch_id BIGINT NOT NULL DEFAULT 1
+        """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS advice_batches (
+                id BIGSERIAL PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT 'collecting',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                delivered_at TIMESTAMP
+            )
+        """)
+
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_advice_batch_id
+            ON advice(batch_id)
         """)
 
         db.execute("""
             CREATE INDEX IF NOT EXISTS
             idx_advice_created_at
             ON advice(created_at)
+        """)
+
+        db.execute("""
+            INSERT INTO advice_batches (status)
+            SELECT 'collecting'
+            WHERE NOT EXISTS (
+                SELECT 1 FROM advice_batches
+            )
+        """)
+
+        db.execute("""
+            UPDATE advice_batches
+            SET status = 'ready'
+            WHERE id = (
+                SELECT MAX(id) FROM advice_batches
+            )
+            AND (
+                SELECT COUNT(*)
+                FROM advice
+                WHERE batch_id = (
+                    SELECT MAX(id) FROM advice_batches
+                )
+            ) >= 720
+            AND status = 'collecting'
         """)
 
     # Переносим источники из старой SQLite,
@@ -514,7 +559,7 @@ def advice_exists(text: str) -> bool:
     return row is not None
 
 
-def save_advice(advice: dict):
+def save_advice(advice: dict, batch_id: int = 1):
 
     text = advice.get("text", "")
 
@@ -542,9 +587,10 @@ def save_advice(advice: dict):
                 text,
                 normalized_text,
                 reply,
-                source_url
+                source_url,
+                batch_id
             )
-            VALUES (%s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s)
             ON CONFLICT DO NOTHING
             RETURNING id
             """,
@@ -553,7 +599,8 @@ def save_advice(advice: dict):
                 text,
                 normalized,
                 advice.get("reply") or "Совет",
-                advice.get("source_url")
+                advice.get("source_url"),
+                batch_id
             )
         ).fetchone()
 
@@ -590,10 +637,139 @@ def save_advice(advice: dict):
         )
 
 
-def get_advice_archive(limit: int = 720):
+def get_current_advice_batch():
 
     with get_pg_connection() as db:
+        batch = db.execute(
+            """
+            SELECT id, status
+            FROM advice_batches
+            WHERE status IN ('collecting', 'ready')
+            ORDER BY id DESC
+            LIMIT 1
+            """
+        ).fetchone()
 
+        if batch is None:
+            batch = db.execute(
+                """
+                INSERT INTO advice_batches (status)
+                VALUES ('collecting')
+                RETURNING id, status
+                """
+            ).fetchone()
+
+    return batch
+
+
+def get_advice_batch_count(batch_id: int):
+
+    with get_pg_connection() as db:
+        result = db.execute(
+            """
+            SELECT COUNT(*) AS total
+            FROM advice
+            WHERE batch_id = %s
+            """,
+            (batch_id,)
+        ).fetchone()
+
+    return result["total"]
+
+
+def complete_advice_batch_if_ready(batch_id: int, target: int = 720):
+
+    with get_pg_connection() as db:
+        result = db.execute(
+            """
+            UPDATE advice_batches
+            SET status = 'ready'
+            WHERE id = %s
+              AND status = 'collecting'
+              AND (
+                  SELECT COUNT(*)
+                  FROM advice
+                  WHERE batch_id = %s
+              ) >= %s
+            RETURNING id
+            """,
+            (batch_id, batch_id, target)
+        ).fetchone()
+
+    return result is not None
+
+
+def confirm_advice_batch(batch_id: int, target: int = 720):
+
+    with get_pg_connection() as db:
+        batch = db.execute(
+            """
+            SELECT id, status
+            FROM advice_batches
+            WHERE id = %s
+            FOR UPDATE
+            """,
+            (batch_id,)
+        ).fetchone()
+
+        if batch is None:
+            raise ValueError("Партия советов не найдена")
+
+        if batch["status"] == "delivered":
+            current = db.execute(
+                """
+                SELECT id
+                FROM advice_batches
+                WHERE status = 'collecting'
+                ORDER BY id DESC
+                LIMIT 1
+                """
+            ).fetchone()
+
+            return current["id"] if current else None, False
+
+        count = db.execute(
+            """
+            SELECT COUNT(*) AS total
+            FROM advice
+            WHERE batch_id = %s
+            """,
+            (batch_id,)
+        ).fetchone()["total"]
+
+        if count < target or batch["status"] != "ready":
+            raise ValueError(
+                f"Партия ещё не готова: {count}/{target}"
+            )
+
+        db.execute(
+            """
+            UPDATE advice_batches
+            SET status = 'delivered',
+                delivered_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+            """,
+            (batch_id,)
+        )
+
+        next_batch = db.execute(
+            """
+            INSERT INTO advice_batches (status)
+            VALUES ('collecting')
+            RETURNING id
+            """
+        ).fetchone()
+
+    return next_batch["id"], True
+
+
+def get_advice_archive(limit: int = 720, batch_id: int = None):
+
+    if batch_id is None:
+        batch = get_current_advice_batch()
+        batch_id = batch["id"]
+
+    with get_pg_connection() as db:
         rows = db.execute(
             """
             SELECT
@@ -603,21 +779,30 @@ def get_advice_archive(limit: int = 720):
                 source_url,
                 created_at
             FROM advice
-            WHERE text IS NOT NULL
+            WHERE batch_id = %s
+              AND text IS NOT NULL
               AND TRIM(text) != ''
             ORDER BY id ASC
             LIMIT %s
             """,
-            (limit,)
+            (batch_id, limit)
         ).fetchall()
 
     return rows
 
 
-def get_advice_count():
+def get_advice_count(batch_id: int = None):
+
+    if batch_id is None:
+        batch = get_current_advice_batch()
+        batch_id = batch["id"]
+
+    return get_advice_batch_count(batch_id)
+
+
+def get_total_advice_count():
 
     with get_pg_connection() as db:
-
         result = db.execute(
             "SELECT COUNT(*) AS total FROM advice"
         ).fetchone()
