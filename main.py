@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, Form
+from fastapi import FastAPI, Form, Body
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 
@@ -25,6 +25,10 @@ from database import (
     advice_exists,
     get_advice_archive,
     get_advice_count,
+    get_current_advice_batch,
+    get_advice_batch_count,
+    complete_advice_batch_if_ready,
+    confirm_advice_batch,
     normalize_advice_text,
     get_sources,
     get_source,
@@ -54,8 +58,9 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_methods=["GET", "OPTIONS"],
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=["X-Advice-Batch-ID"],
 )
 
 IS_RENDER = os.getenv("RENDER", "").lower() == "true"
@@ -254,7 +259,7 @@ ADVICE_CATEGORY_NAMES = {
 }
 
 
-def get_next_advice_category():
+def get_next_advice_category(batch_id: int):
     """
     Считает старые записи отдельной неизменяемой коллекцией.
     Категории и квоты Gemini рассчитываются только для недостающих
@@ -266,18 +271,24 @@ def get_next_advice_category():
             """
             SELECT source_url, COUNT(*) AS total
             FROM advice
-            WHERE source_url LIKE 'dailywisdom://gemini/%'
+            WHERE batch_id = %s
+              AND source_url LIKE 'dailywisdom://gemini/%'
             GROUP BY source_url
-            """
+            """,
+            (batch_id,)
         ).fetchall()
 
         legacy_row = db.execute(
             """
             SELECT COUNT(*) AS total
             FROM advice
-            WHERE source_url IS NULL
-               OR source_url NOT LIKE 'dailywisdom://gemini/%'
-            """
+            WHERE batch_id = %s
+              AND (
+                  source_url IS NULL
+                  OR source_url NOT LIKE 'dailywisdom://gemini/%'
+              )
+            """,
+            (batch_id,)
         ).fetchone()
 
     legacy_count = legacy_row["total"]
@@ -353,9 +364,12 @@ async def collect_one_advice():
 
     async with advice_collection_lock:
 
-        current_count = get_advice_count()
+        batch = get_current_advice_batch()
+        batch_id = batch["id"]
+        current_count = get_advice_batch_count(batch_id)
 
-        if current_count >= ADVICE_TARGET:
+        if batch["status"] != "collecting" or current_count >= ADVICE_TARGET:
+            complete_advice_batch_if_ready(batch_id, ADVICE_TARGET)
             print(
                 "DailyWisdom: архив уже заполнен:",
                 current_count
@@ -363,7 +377,7 @@ async def collect_one_advice():
             return
 
         try:
-            category = get_next_advice_category()
+            category = get_next_advice_category(batch_id)
 
             if category is None:
                 print(
@@ -400,7 +414,8 @@ async def collect_one_advice():
                         "text": advice_text,
                         "reply": reply,
                         "source_url": f"dailywisdom://gemini/{category}"
-                    }
+                    },
+                    batch_id=batch_id
                 )
 
                 if is_new:
@@ -410,7 +425,7 @@ async def collect_one_advice():
                         "DailyWisdom: новый совет создан Gemini и сохранён. "
                         f"Категория: {ADVICE_CATEGORY_NAMES[category]}, "
                         f"ID: {advice_id}, "
-                        f"Всего: {new_count}/{ADVICE_TARGET}"
+                        f"Партия {batch_id}: {new_count}/{ADVICE_TARGET}"
                     )
                     return
 
@@ -435,31 +450,30 @@ async def collect_one_advice():
 async def advice_scheduler():
 
     print(
-        "DailyWisdom: запуск генератора советов Gemini "
-        "(старые записи сохраняются без изменений)"
+        "DailyWisdom: генератор советов Gemini запущен. "
+        "Партии по 720 советов; старые записи сохраняются."
     )
 
     while True:
 
-        current_count = get_advice_count()
+        batch = get_current_advice_batch()
+        batch_id = batch["id"]
+        current_count = get_advice_batch_count(batch_id)
 
         if current_count >= ADVICE_TARGET:
+            complete_advice_batch_if_ready(batch_id, ADVICE_TARGET)
             print(
-                "DailyWisdom: сбор завершён! "
-                f"Получено {current_count} советов."
+                f"DailyWisdom: партия {batch_id} готова "
+                f"({current_count}/{ADVICE_TARGET}); жду подтверждения ESP32."
             )
-            return
+            await asyncio.sleep(ADVICE_COLLECT_INTERVAL)
+            continue
+
+        if batch["status"] != "collecting":
+            await asyncio.sleep(ADVICE_COLLECT_INTERVAL)
+            continue
 
         await collect_one_advice()
-
-        current_count = get_advice_count()
-
-        if current_count >= ADVICE_TARGET:
-            print(
-                "DailyWisdom: архив из 720 советов готов!"
-            )
-            return
-
         await asyncio.sleep(ADVICE_COLLECT_INTERVAL)
 
 
@@ -598,27 +612,33 @@ async def quotes_archive():
 @app.get("/api/advice/status")
 async def advice_status():
 
-    count = get_advice_count()
+    batch = get_current_advice_batch()
+    batch_id = batch["id"]
+    count = get_advice_batch_count(batch_id)
 
     return {
-        "status": "complete" if count >= ADVICE_TARGET else "collecting",
+        "status": batch["status"],
+        "batch_id": batch_id,
         "count": count,
         "target": ADVICE_TARGET,
-        "complete": count >= ADVICE_TARGET
+        "complete": batch["status"] == "ready" and count >= ADVICE_TARGET
     }
 
 
 @app.get("/api/advice/archive")
 async def advice_archive():
 
-    count = get_advice_count()
+    batch = get_current_advice_batch()
+    batch_id = batch["id"]
+    count = get_advice_batch_count(batch_id)
 
-    if count < ADVICE_TARGET:
+    if count < ADVICE_TARGET or batch["status"] != "ready":
 
         return JSONResponse(
             {
                 "status": "error",
                 "message": "Archive is incomplete",
+                "batch_id": batch_id,
                 "count": count,
                 "required": ADVICE_TARGET,
                 "complete": False
@@ -626,7 +646,7 @@ async def advice_archive():
             status_code=503
         )
 
-    advices = get_advice_archive(ADVICE_TARGET)
+    advices = get_advice_archive(ADVICE_TARGET, batch_id=batch_id)
 
     if len(advices) != ADVICE_TARGET:
 
@@ -634,6 +654,7 @@ async def advice_archive():
             {
                 "status": "error",
                 "message": "Archive is incomplete",
+                "batch_id": batch_id,
                 "count": len(advices),
                 "required": ADVICE_TARGET,
                 "complete": False
@@ -641,17 +662,55 @@ async def advice_archive():
             status_code=503
         )
 
+    return JSONResponse(
+        {
+            "batch_id": batch_id,
+            "count": ADVICE_TARGET,
+            "complete": True,
+            "advices": [
+                {
+                    "id": advice["id"],
+                    "text": advice["text"],
+                    "reply": advice["reply"]
+                }
+                for advice in advices
+            ]
+        },
+        headers={"X-Advice-Batch-ID": str(batch_id)}
+    )
+
+
+@app.post("/api/advice/confirm")
+async def confirm_advice_delivery(batch_id: int = Body(..., embed=True)):
+
+    try:
+        next_batch_id, newly_confirmed = confirm_advice_batch(
+            batch_id,
+            ADVICE_TARGET
+        )
+
+    except ValueError as error:
+        return JSONResponse(
+            {"status": "error", "message": str(error)},
+            status_code=409
+        )
+
+    if newly_confirmed:
+        print(
+            f"DailyWisdom: ESP32 подтвердил получение партии {batch_id}. "
+            f"Создана следующая партия {next_batch_id}."
+        )
+    else:
+        print(
+            f"DailyWisdom: повторное подтверждение партии {batch_id}; "
+            "новая партия не создавалась."
+        )
+
     return {
-        "count": ADVICE_TARGET,
-        "complete": True,
-        "advices": [
-            {
-                "id": advice["id"],
-                "text": advice["text"],
-                "reply": advice["reply"]
-            }
-            for advice in advices
-        ]
+        "status": "ok",
+        "confirmed_batch_id": batch_id,
+        "next_batch_id": next_batch_id,
+        "new_batch_started": newly_confirmed
     }
 
 
