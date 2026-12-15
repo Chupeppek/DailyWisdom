@@ -259,6 +259,7 @@ ADVICE_CATEGORY_NAMES = {
 }
 
 
+
 def get_next_advice_category(batch_id: int):
     """
     Считает старые записи отдельной неизменяемой коллекцией.
@@ -272,7 +273,7 @@ def get_next_advice_category(batch_id: int):
             SELECT source_url, COUNT(*) AS total
             FROM advice
             WHERE batch_id = %s
-              AND source_url LIKE 'dailywisdom://gemini/%'
+              AND source_url LIKE 'dailywisdom://gemini/%%'
             GROUP BY source_url
             """,
             (batch_id,)
@@ -285,13 +286,14 @@ def get_next_advice_category(batch_id: int):
             WHERE batch_id = %s
               AND (
                   source_url IS NULL
-                  OR source_url NOT LIKE 'dailywisdom://gemini/%'
+                  OR source_url NOT LIKE 'dailywisdom://gemini/%%'
               )
             """,
             (batch_id,)
         ).fetchone()
 
     legacy_count = legacy_row["total"]
+
     generated_counts = {
         category: 0
         for category in ADVICE_CATEGORY_WEIGHTS
@@ -299,6 +301,7 @@ def get_next_advice_category(batch_id: int):
 
     for row in rows:
         category = (row["source_url"] or "").rsplit("/", 1)[-1]
+
         if category in generated_counts:
             generated_counts[category] = row["total"]
 
@@ -312,12 +315,14 @@ def get_next_advice_category(batch_id: int):
         category: generation_target * weight
         for category, weight in ADVICE_CATEGORY_WEIGHTS.items()
     }
+
     quotas = {
         category: int(value)
         for category, value in exact_quotas.items()
     }
 
     remainder = generation_target - sum(quotas.values())
+
     remainder_order = sorted(
         exact_quotas,
         key=lambda category: exact_quotas[category] - quotas[category],
