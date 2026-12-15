@@ -720,7 +720,7 @@ def confirm_advice_batch(batch_id: int, target: int = 720):
                 """
                 SELECT id
                 FROM advice_batches
-                WHERE status = 'collecting'
+                WHERE status IN ('collecting', 'ready')
                 ORDER BY id DESC
                 LIMIT 1
                 """
