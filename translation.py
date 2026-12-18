@@ -6,7 +6,6 @@ import asyncio
 import httpx
 
 
-
 # =====================================================
 # GEMINI: ОСНОВНАЯ И РЕЗЕРВНАЯ МОДЕЛИ
 # =====================================================
@@ -26,7 +25,6 @@ GEMINI_API_URL = (
     "models/{model}:generateContent"
 )
 
-# Время, до которого модель временно недоступна.
 MODEL_COOLDOWNS = {}
 
 
@@ -122,6 +120,10 @@ def _get_retry_delay(response, attempt, is_rate_limit):
     return max([fallback, *delays])
 
 
+# =====================================================
+# GEMINI GENERATION
+# =====================================================
+
 async def generate_gemini(
     prompt: str,
     json_mode: bool = False,
@@ -168,8 +170,6 @@ async def generate_gemini(
                 if MODEL_COOLDOWNS.get(model, 0) <= now
             ]
 
-            # Если обе модели временно недоступны,
-            # ждём ближайшего восстановления.
             if not available_models:
 
                 next_available = min(
@@ -254,67 +254,69 @@ async def generate_gemini(
 
                     continue
 
-                # Ошибки авторизации, неправильные запросы
-                # и другие постоянные ошибки не маскируем.
                 response.raise_for_status()
 
                 data = response.json()
 
-try:
-    candidate = data["candidates"][0]
-except (KeyError, IndexError, TypeError):
-    raise RuntimeError(
-        f"{model} не вернула кандидата: {data}"
-    )
+                try:
+                    candidate = data["candidates"][0]
 
-finish_reason = candidate.get("finishReason")
+                except (KeyError, IndexError, TypeError):
+                    raise RuntimeError(
+                        f"{model} не вернула кандидата: {data}"
+                    )
 
-parts = (
-    candidate.get("content", {})
-    .get("parts", [])
-)
+                finish_reason = candidate.get("finishReason")
 
-result = "".join(
-    part.get("text", "")
-    for part in parts
-    if isinstance(part, dict)
-    and isinstance(part.get("text"), str)
-)
+                parts = (
+                    candidate.get("content", {})
+                    .get("parts", [])
+                )
 
-if finish_reason != "STOP":
-    print(
-        f"DailyWisdom: {model}: "
-        f"finishReason={finish_reason}, "
-        f"parts={len(parts)}, "
-        f"text_length={len(result)}"
-    )
+                result = "".join(
+                    part.get("text", "")
+                    for part in parts
+                    if isinstance(part, dict)
+                    and isinstance(part.get("text"), str)
+                )
 
-    raise RuntimeError(
-        f"{model}: генерация завершилась некорректно: "
-        f"{finish_reason}"
-    )
+                if finish_reason != "STOP":
 
-if not result.strip():
-    raise RuntimeError(
-        f"{model} вернула пустой текст"
-    )
+                    print(
+                        f"DailyWisdom: {model}: "
+                        f"finishReason={finish_reason}, "
+                        f"parts={len(parts)}, "
+                        f"text_length={len(result)}"
+                    )
 
-# Логируем подозрительно короткие ответы.
-if len(result.strip()) < 10:
-    print(
-        f"DailyWisdom WARNING: очень короткий ответ "
-        f"от {model}: {result!r}"
-    )
+                    raise RuntimeError(
+                        f"{model}: генерация завершилась "
+                        f"некорректно: {finish_reason}"
+                    )
 
-return result.strip()
+                if not result.strip():
+                    raise RuntimeError(
+                        f"{model} вернула пустой текст"
+                    )
+
+                if len(result.strip()) < 10:
+                    print(
+                        f"DailyWisdom WARNING: очень короткий "
+                        f"ответ от {model}: {result!r}"
+                    )
+
+                return result.strip()
 
             # Если все доступные модели отказали,
             # следующий проход проверит время восстановления.
 
 
-
+# =====================================================
+# ПЕРЕВОДЫ ЦИТАТ
+# =====================================================
 
 async def translate_to_russian(text: str):
+
     if not text or not text.strip():
         raise ValueError("Нельзя переводить пустой текст")
 
@@ -338,6 +340,7 @@ async def translate_to_russian(text: str):
 
 
 async def translate_author_to_russian(author: str):
+
     if not author or not author.strip():
         return "Неизвестный автор"
 
@@ -361,23 +364,6 @@ async def translate_author_to_russian(author: str):
 async def translate_quotes_batch(quotes: list):
     """
     Переводит пакет цитат и авторов одним запросом Gemini.
-
-    Вход:
-    [
-        {"text": "...", "author": "..."},
-        ...
-    ]
-
-    Выход:
-    [
-        {
-            "original_text": "...",
-            "text": "...",
-            "original_author": "...",
-            "author": "..."
-        },
-        ...
-    ]
     """
 
     if not quotes:
@@ -389,6 +375,7 @@ async def translate_quotes_batch(quotes: list):
     source = []
 
     for index, quote in enumerate(quotes):
+
         text = quote.get("text", "")
         author = quote.get("author", "Неизвестный автор")
 
@@ -438,9 +425,9 @@ async def translate_quotes_batch(quotes: list):
 
     try:
         result = json.loads(raw)
+
     except json.JSONDecodeError:
-        # Дополнительная попытка извлечь JSON,
-        # если модель всё-таки добавила лишний текст.
+
         match = re.search(r"\{.*\}", raw, re.DOTALL)
 
         if not match:
@@ -451,7 +438,9 @@ async def translate_quotes_batch(quotes: list):
     translations = result.get("translations")
 
     if not isinstance(translations, list):
-        raise RuntimeError("В ответе Gemini отсутствует список translations")
+        raise RuntimeError(
+            "В ответе Gemini отсутствует список translations"
+        )
 
     if len(translations) != len(source):
         raise RuntimeError(
@@ -462,6 +451,7 @@ async def translate_quotes_batch(quotes: list):
     by_index = {}
 
     for item in translations:
+
         index = item.get("index")
 
         if not isinstance(index, int) or index not in range(len(source)):
@@ -492,13 +482,12 @@ async def translate_quotes_batch(quotes: list):
     return [by_index[i] for i in range(len(source))]
 
 
-
 # =====================================================
 # ЗАЩИТА ОТ ПОВТОРЯЮЩИХСЯ ШАБЛОНОВ
 # =====================================================
 
 MAX_ADVICE_LENGTH = 120
-MAX_REPLY_LENGTH = 60
+MAX_REPLY_LENGTH = 120
 
 FORBIDDEN_OPENINGS = [
     r"^один старый мудрец",
@@ -514,12 +503,17 @@ FORBIDDEN_OPENINGS = [
     r"^есть одна старая поговорка",
 ]
 
+
 def normalize_opening(text: str) -> str:
+
     text = text.lower().strip()
     text = re.sub(r"[^\w\s]", "", text)
+
     return " ".join(text.split())
 
+
 def is_complete_text(text: str, min_length: int = 10) -> bool:
+
     if not isinstance(text, str):
         return False
 
@@ -528,14 +522,13 @@ def is_complete_text(text: str, min_length: int = 10) -> bool:
     if len(text) < min_length:
         return False
 
-    # Предложение должно заканчиваться знаком завершения.
-    if not re.search(r'[.!?…][»"”\']?$', text):
-        return False
-
-    return True
+    return bool(
+        re.search(r'[.!?…][»"”\']?$', text)
+    )
 
 
 def validate_advice_style(text: str, recent_texts=None):
+
     if not text or not text.strip():
         return False, "Пустой совет"
 
@@ -543,19 +536,21 @@ def validate_advice_style(text: str, recent_texts=None):
         return False, "Незавершённое предложение"
 
     if len(text) > MAX_ADVICE_LENGTH:
-        return False, f"Слишком длинный совет: {len(text)} символов"
+        return False, (
+            f"Слишком длинный совет: {len(text)} символов"
+        )
 
     normalized = normalize_opening(text)
 
     for pattern in FORBIDDEN_OPENINGS:
+
         if re.search(pattern, normalized):
             return False, "Шаблонное вступление"
 
-    # Проверяем первые слова на сходство
-    # с началом последних советов.
     new_words = normalized.split()[:7]
 
     for old_text in (recent_texts or []):
+
         old_words = normalize_opening(old_text).split()[:7]
 
         if len(new_words) < 3 or len(old_words) < 3:
@@ -564,8 +559,10 @@ def validate_advice_style(text: str, recent_texts=None):
         common = 0
 
         for a, b in zip(new_words, old_words):
+
             if a != b:
                 break
+
             common += 1
 
         if common >= 4:
@@ -574,12 +571,16 @@ def validate_advice_style(text: str, recent_texts=None):
     return True, "OK"
 
 
-
+# =====================================================
+# ОТВЕТ GEMINI НА СОВЕТ
+# =====================================================
 
 async def generate_advice_reply(advice: str) -> str:
 
     if not advice or not advice.strip():
-        raise ValueError("Нельзя создавать ответ на пустой совет")
+        raise ValueError(
+            "Нельзя создавать ответ на пустой совет"
+        )
 
     prompt = f"""
 Ты — второй голос DailyWisdom.
@@ -594,7 +595,7 @@ async def generate_advice_reply(advice: str) -> str:
 
 Правила:
 - Только русский язык.
-- Максимум 60 символов.
+- Максимум 120 символов.
 - Предпочтительно одно короткое предложение.
 - Не повторяй совет.
 - Не используй названия игр и персонажей.
@@ -605,57 +606,80 @@ async def generate_advice_reply(advice: str) -> str:
 """
 
     for attempt in range(3):
-        result = await generate_gemini(
-            prompt,
-            temperature=1.0
-        )
+
+        try:
+
+            result = await generate_gemini(
+                prompt,
+                temperature=1.0
+            )
+
+        except RuntimeError as error:
+
+            print(
+                "DailyWisdom: ошибка генерации ответа: "
+                f"{error}. Попытка {attempt + 1}/3."
+            )
+
+            continue
 
         result = result.strip().strip('"«»“”')
 
-    if (
-        result
-        and len(result) <= MAX_REPLY_LENGTH
-        and is_complete_text(result, min_length=5)
-       ):
-        return result
+        if (
+            result
+            and len(result) <= MAX_REPLY_LENGTH
+            and is_complete_text(result, min_length=5)
+        ):
+            return result
 
         print(
-            "DailyWisdom: ответ слишком длинный или пустой. "
+            "DailyWisdom: ответ слишком длинный, "
+            "короткий или незавершённый. "
             f"Попытка {attempt + 1}/3."
         )
 
-        prompt += "\nПредыдущий вариант не подошёл. Напиши короче."
+        prompt += (
+            "\nПредыдущий вариант не подошёл. "
+            "Напиши совершенно новую короткую реплику. "
+            "Максимум 120 символов. "
+            "Обязательно закончи предложение."
+        )
 
-    raise RuntimeError("Не удалось получить короткий ответ Gemini")
+    raise RuntimeError(
+        "Не удалось получить корректный ответ Gemini"
+    )
 
+
+# =====================================================
+# ГЕНЕРАЦИЯ СОВЕТОВ DAILYWISDOM
+# =====================================================
 
 async def generate_daily_advice(
     category: str,
     recent_texts: list | None = None
 ) -> str:
-    """
-    Создаёт короткий оригинальный совет DailyWisdom.
-    Общий стиль: приключенческое фэнтези, игровой мир,
-    странная бытовая мудрость и редкая философия.
-    """
 
     category_instructions = {
+
         "everyday_absurd": """
 Бытовой рандом с атмосферой приключенческого мира.
 Обычные вещи и ситуации могут описываться так, будто
 это часть жизни большого королевства, деревни или похода.
 Но сама ситуация должна оставаться узнаваемой и земной.
 """,
+
         "useful_ironic": """
 Короткая действительно полезная мысль о жизни, учёбе,
 привычках, общении или повседневных делах.
 Подавай её с иронией и лёгким духом старой мудрости,
 без нравоучений и мотивационных лозунгов.
 """,
+
         "chaos": """
 Неожиданный абсурд, странное наблюдение, парадокс
 или внезапный поворот мысли.
 """,
+
         "game_flavor": """
 Приключенческое фэнтези с ощущением большого живого мира:
 древние королевства, походы, таверны, руины, леса,
@@ -668,10 +692,10 @@ async def generate_daily_advice(
     }
 
     if category not in category_instructions:
-        raise ValueError(f"Неизвестная категория совета: {category}")
+        raise ValueError(
+            f"Неизвестная категория совета: {category}"
+        )
 
-    # get_recent_advice_texts() возвращает записи от новых к старым.
-    # Поэтому первые элементы — самые свежие.
     recent = [
         item.strip()
         for item in (recent_texts or [])[:40]
@@ -711,10 +735,12 @@ async def generate_daily_advice(
    леса, горы, руины, таверны, гоблины, гномы, дварфы,
    странники, короли, торговцы и внезапные события.
    Мир должен ощущаться большим, древним и немного нелепым.
+
 2. Мир-песочница, в котором постоянно что-то происходит:
    маленькие случайности могут менять судьбы поселений,
    странные существа живут своей жизнью, а у каждого
    события будто есть собственная история.
+
 3. Ироничная, немного хулиганская и местами абсурдная
    авторская подача: смешные наблюдения, неожиданные
    сравнения, простая житейская мудрость и редкая философия.
@@ -758,7 +784,7 @@ async def generate_daily_advice(
 
 1. Совет должен быть коротким: 1–3 предложения.
    Предпочтительно 1 предложение. Обычно 5–25 слов.
-   Максимум 180 символов.
+   Максимум 120 символов.
 2. Он должен звучать естественно, живо и запоминаться.
 3. Не каждый совет обязан быть прямой инструкцией.
    Это может быть наблюдение, правило, предупреждение,
@@ -817,20 +843,22 @@ async def generate_daily_advice(
 - Не слишком ли он похож на обычную мотивационную цитату?
 - Не перегружен ли он фэнтези, магией или игровыми словами?
 - Не повторяет ли он недавнюю тему или шутку?
+- Длина не превышает 120 символов?
+- Предложение полностью закончено?
 
-Если совет длинный, банальный или похож на предыдущие,
+Если совет длинный, банальный или похожий на предыдущие,
 придумай новый.
 
 Верни только один готовый совет. Без кавычек,
 нумерации, пояснений и дополнительных комментариев.
 """
 
-    
     for attempt in range(5):
 
         current_prompt = prompt
 
         if attempt > 0:
+
             current_prompt += """
 
 ПРЕДЫДУЩИЙ ВАРИАНТ НЕ ПОДОШЁЛ.
@@ -839,13 +867,26 @@ async def generate_daily_advice(
 Не используй мудрецов, древние поговорки,
 шаблонные вступления и знакомую структуру.
 Начни текст совершенно иначе.
+
 Максимум 120 символов.
+Обязательно закончи предложение.
 """
 
-        result = await generate_gemini(
-            current_prompt,
-            temperature=1.15
-        )
+        try:
+
+            result = await generate_gemini(
+                current_prompt,
+                temperature=1.15
+            )
+
+        except RuntimeError as error:
+
+            print(
+                "DailyWisdom: ошибка генерации совета: "
+                f"{error}. Попытка {attempt + 1}/5."
+            )
+
+            continue
 
         result = result.strip().strip('"«»“”')
 
@@ -863,6 +904,6 @@ async def generate_daily_advice(
         )
 
     raise RuntimeError(
-        "Gemini не смог создать совет без повторяющегося шаблона"
+        "Gemini не смог создать завершённый "
+        "совет без повторяющегося шаблона"
     )
-
