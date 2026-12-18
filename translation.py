@@ -473,61 +473,119 @@ async def translate_quotes_batch(quotes: list):
     return [by_index[i] for i in range(len(source))]
 
 
+
+# =====================================================
+# ЗАЩИТА ОТ ПОВТОРЯЮЩИХСЯ ШАБЛОНОВ
+# =====================================================
+
+MAX_ADVICE_LENGTH = 120
+MAX_REPLY_LENGTH = 60
+
+FORBIDDEN_OPENINGS = [
+    r"^один старый мудрец",
+    r"^однажды один мудрец",
+    r"^как говорил (?:один )?(?:старый )?мудрец",
+    r"^древний мудрец",
+    r"^старый мудрец",
+    r"^мудрецы говорили",
+    r"^древние говорили",
+    r"^запомни",
+    r"^никогда не забывай",
+    r"^в старые времена",
+    r"^есть одна старая поговорка",
+]
+
+def normalize_opening(text: str) -> str:
+    text = text.lower().strip()
+    text = re.sub(r"[^\w\s]", "", text)
+    return " ".join(text.split())
+
+
+def validate_advice_style(text: str, recent_texts=None):
+    if not text or not text.strip():
+        return False, "Пустой совет"
+
+    if len(text) > MAX_ADVICE_LENGTH:
+        return False, f"Слишком длинный совет: {len(text)} символов"
+
+    normalized = normalize_opening(text)
+
+    for pattern in FORBIDDEN_OPENINGS:
+        if re.search(pattern, normalized):
+            return False, "Шаблонное вступление"
+
+    # Проверяем первые слова на сходство
+    # с началом последних советов.
+    new_words = normalized.split()[:7]
+
+    for old_text in (recent_texts or []):
+        old_words = normalize_opening(old_text).split()[:7]
+
+        if len(new_words) < 3 or len(old_words) < 3:
+            continue
+
+        common = 0
+
+        for a, b in zip(new_words, old_words):
+            if a != b:
+                break
+            common += 1
+
+        if common >= 4:
+            return False, "Повторяющееся начало совета"
+
+    return True, "OK"
+
+
+
+
 async def generate_advice_reply(advice: str) -> str:
-    """
-    Создаёт короткую авторскую реплику к совету DailyWisdom.
-    Реплика дополняет совет, а не пересказывает его.
-    """
 
     if not advice or not advice.strip():
         raise ValueError("Нельзя создавать ответ на пустой совет")
 
     prompt = f"""
-Ты — второй голос DailyWisdom: немного странный, ироничный
-путник из мира, где рядом существуют древние королевства,
-обычные деревни, нелепые происшествия и бытовые заботы.
+Ты — второй голос DailyWisdom.
 
-Тебе дан один совет. Напиши к нему короткую реплику-комментарий,
-будто автор усмехнулся у костра и добавил пару слов.
+Напиши короткую ироничную реплику к совету.
+Она должна дополнять его, а не пересказывать.
 
-СТИЛЬ:
-- Лёгкая ирония, сухой юмор, неожиданная мудрость.
-- Иногда допустимы фэнтезийные или приключенческие образы,
-  но не добавляй магию просто ради магии.
-- Реплика может звучать как замечание старого воина,
-  трактирщика, странствующего мудреца или обычного человека.
-- Не копируй известные цитаты, песни или реплики персонажей.
+Стиль:
+- Сухой юмор, лёгкий абсурд.
+- Иногда приключенческая атмосфера.
+- Без обязательной магии и фэнтези.
 
-ПРАВИЛА:
+Правила:
 - Только русский язык.
-- 1–3 коротких предложения; лучше одно.
-- Обычно до 120 символов.
-- Не повторяй и не пересказывай совет.
-- Не объясняй шутку и не добавляй заголовок.
-- Не упоминай названия игр, групп, песен и персонажей.
-- Не добавляй опасные рекомендации, алкоголь, табак или наркотики.
-- Верни только реплику, без кавычек.
+- Максимум 60 символов.
+- Предпочтительно одно короткое предложение.
+- Не повторяй совет.
+- Не используй названия игр и персонажей.
+- Верни только реплику без кавычек.
 
-СОВЕТ:
+Совет:
 {advice}
 """
 
-    result = await generate_gemini(
-        prompt,
-        temperature=1.0
-    )
-
-    result = result.strip().strip('"«»“”')
-
-    if not result:
-        raise RuntimeError("Gemini вернул пустую реплику")
-
-    if len(result) > 220:
-        raise RuntimeError(
-            f"Gemini вернул слишком длинную реплику: {len(result)} символов"
+    for attempt in range(3):
+        result = await generate_gemini(
+            prompt,
+            temperature=1.0
         )
 
-    return result
+        result = result.strip().strip('"«»“”')
+
+        if result and len(result) <= MAX_REPLY_LENGTH:
+            return result
+
+        print(
+            "DailyWisdom: ответ слишком длинный или пустой. "
+            f"Попытка {attempt + 1}/3."
+        )
+
+        prompt += "\nПредыдущий вариант не подошёл. Напиши короче."
+
+    raise RuntimeError("Не удалось получить короткий ответ Gemini")
 
 
 async def generate_daily_advice(
@@ -726,19 +784,44 @@ async def generate_daily_advice(
 нумерации, пояснений и дополнительных комментариев.
 """
 
-    result = await generate_gemini(
-        prompt,
-        temperature=1.15
-    )
+    
+    for attempt in range(5):
 
-    result = result.strip().strip('"«»“”')
+        current_prompt = prompt
 
-    if not result:
-        raise RuntimeError("Gemini вернул пустой совет")
+        if attempt > 0:
+            current_prompt += """
 
-    if len(result) > 350:
-        raise RuntimeError(
-            f"Gemini вернул слишком длинный совет: {len(result)} символов"
+ПРЕДЫДУЩИЙ ВАРИАНТ НЕ ПОДОШЁЛ.
+
+Придумай совершенно другую идею.
+Не используй мудрецов, древние поговорки,
+шаблонные вступления и знакомую структуру.
+Начни текст совершенно иначе.
+Максимум 120 символов.
+"""
+
+        result = await generate_gemini(
+            current_prompt,
+            temperature=1.15
         )
 
-    return result
+        result = result.strip().strip('"«»“”')
+
+        valid, reason = validate_advice_style(
+            result,
+            recent
+        )
+
+        if valid:
+            return result
+
+        print(
+            "DailyWisdom: совет отклонён: "
+            f"{reason}. Попытка {attempt + 1}/5."
+        )
+
+    raise RuntimeError(
+        "Gemini не смог создать совет без повторяющегося шаблона"
+    )
+
