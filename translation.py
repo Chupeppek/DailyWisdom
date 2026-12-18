@@ -539,8 +539,8 @@ def validate_advice_style(text: str, recent_texts=None):
     if not text or not text.strip():
         return False, "Пустой совет"
 
-    if not is_complete_text(text):
-    return False, "Незавершённое предложение"
+    if not is_complete_text(text, min_length=15):
+        return False, "Незавершённое предложение"
 
     if len(text) > MAX_ADVICE_LENGTH:
         return False, f"Слишком длинный совет: {len(text)} символов"
