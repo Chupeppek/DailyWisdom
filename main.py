@@ -245,10 +245,10 @@ async def hourly_scheduler():
 # Пропорции применяются только к новым советам Gemini.
 # Уже существующие записи не редактируются и не пересоздаются.
 ADVICE_CATEGORY_WEIGHTS = {
-    "everyday_absurd": 0.45,
-    "useful_ironic": 0.25,
-    "chaos": 0.15,
-    "game_flavor": 0.15,
+    "everyday_absurd": 0.25,
+    "useful_ironic": 0.15,
+    "chaos": 0.20,
+    "game_flavor": 0.40,
 }
 
 ADVICE_CATEGORY_NAMES = {
