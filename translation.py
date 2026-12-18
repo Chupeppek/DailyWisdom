@@ -260,34 +260,53 @@ async def generate_gemini(
 
                 data = response.json()
 
-                try:
-                    result = (
-                        data["candidates"][0]
-                        ["content"]["parts"][0]["text"]
-                    )
+try:
+    candidate = data["candidates"][0]
+except (KeyError, IndexError, TypeError):
+    raise RuntimeError(
+        f"{model} не вернула кандидата: {data}"
+    )
 
-                except (KeyError, IndexError, TypeError):
-                    raise RuntimeError(
-                        f"{model} вернула неожиданный ответ: {data}"
-                    )
+finish_reason = candidate.get("finishReason")
 
-                if not result or not result.strip():
-                    raise RuntimeError(
-                        f"{model} вернула пустой ответ"
-                    )
+parts = (
+    candidate.get("content", {})
+    .get("parts", [])
+)
 
-                if model == MODEL:
-                    print(
-                        f"DailyWisdom: ответ получен "
-                        f"от основной модели {model}."
-                    )
-                else:
-                    print(
-                        f"DailyWisdom: резервная модель "
-                        f"{model} успешно выполнила запрос."
-                    )
+result = "".join(
+    part.get("text", "")
+    for part in parts
+    if isinstance(part, dict)
+    and isinstance(part.get("text"), str)
+)
 
-                return result.strip()
+if finish_reason != "STOP":
+    print(
+        f"DailyWisdom: {model}: "
+        f"finishReason={finish_reason}, "
+        f"parts={len(parts)}, "
+        f"text_length={len(result)}"
+    )
+
+    raise RuntimeError(
+        f"{model}: генерация завершилась некорректно: "
+        f"{finish_reason}"
+    )
+
+if not result.strip():
+    raise RuntimeError(
+        f"{model} вернула пустой текст"
+    )
+
+# Логируем подозрительно короткие ответы.
+if len(result.strip()) < 10:
+    print(
+        f"DailyWisdom WARNING: очень короткий ответ "
+        f"от {model}: {result!r}"
+    )
+
+return result.strip()
 
             # Если все доступные модели отказали,
             # следующий проход проверит время восстановления.
@@ -500,10 +519,28 @@ def normalize_opening(text: str) -> str:
     text = re.sub(r"[^\w\s]", "", text)
     return " ".join(text.split())
 
+def is_complete_text(text: str, min_length: int = 10) -> bool:
+    if not isinstance(text, str):
+        return False
+
+    text = text.strip()
+
+    if len(text) < min_length:
+        return False
+
+    # Предложение должно заканчиваться знаком завершения.
+    if not re.search(r'[.!?…][»"”\']?$', text):
+        return False
+
+    return True
+
 
 def validate_advice_style(text: str, recent_texts=None):
     if not text or not text.strip():
         return False, "Пустой совет"
+
+    if not is_complete_text(text):
+    return False, "Незавершённое предложение"
 
     if len(text) > MAX_ADVICE_LENGTH:
         return False, f"Слишком длинный совет: {len(text)} символов"
@@ -575,8 +612,12 @@ async def generate_advice_reply(advice: str) -> str:
 
         result = result.strip().strip('"«»“”')
 
-        if result and len(result) <= MAX_REPLY_LENGTH:
-            return result
+    if (
+        result
+        and len(result) <= MAX_REPLY_LENGTH
+        and is_complete_text(result, min_length=5)
+       ):
+        return result
 
         print(
             "DailyWisdom: ответ слишком длинный или пустой. "
