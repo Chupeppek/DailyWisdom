@@ -689,7 +689,7 @@ GENERAL_TOPICS = [
 
 def choose_advice_topic():
 
-    if random.random() < 0.60:
+    if random.random() < 0.40:
         return random.choice(CREATURE_TOPICS)
 
     return random.choice(GENERAL_TOPICS)
