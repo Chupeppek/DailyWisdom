@@ -630,6 +630,18 @@ async def advice_status():
     }
 
 
+def prepare_text_for_epaper(value):
+    if not value:
+        return ""
+
+    return " ".join(
+        str(value)
+        .replace("\\n", " ")
+        .replace("\\r", " ")
+        .split()
+    )
+
+
 @app.get("/api/advice/archive")
 async def advice_archive():
 
@@ -675,15 +687,14 @@ async def advice_archive():
             "advices": [
                 {
                     "id": advice["id"],
-                    "text": advice["text"],
-                    "reply": advice["reply"]
+                    "text": prepare_text_for_epaper(advice["text"]),
+                    "reply": prepare_text_for_epaper(advice["reply"])
                 }
                 for advice in advices
             ]
         },
         headers={"X-Advice-Batch-ID": str(batch_id)}
     )
-
 
 @app.post("/api/advice/confirm")
 async def confirm_advice_delivery(batch_id: int = Body(..., embed=True)):
